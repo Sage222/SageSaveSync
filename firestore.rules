@@ -54,7 +54,7 @@ service cloud.firestore {
              data.sha256Hash is string && data.sha256Hash.size() >= 1 && data.sha256Hash.size() <= 128 &&
              data.sourceDeviceId is string && data.sourceDeviceId.size() >= 1 && data.sourceDeviceId.size() <= 128 &&
              data.sourceDeviceName is string && data.sourceDeviceName.size() >= 1 && data.sourceDeviceName.size() <= 100 &&
-             data.contentPreview is string && data.contentPreview.size() <= 65536 &&
+             data.contentPreview is string && data.contentPreview.size() <= 750000 &&
              data.version is int && data.version >= 1 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;

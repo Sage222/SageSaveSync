@@ -29,12 +29,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +49,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -65,14 +69,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.GoogleDriveClient
 import com.example.data.LocalSyncDatabase
 import com.example.data.SyncCloudRepository
 import com.example.data.WifiDirectAndFileEngine
@@ -82,6 +91,7 @@ import com.example.ui.FullAuditLogsTab
 import com.example.ui.SyncPairsDashboardTab
 import com.example.ui.SyncViewModel
 import com.example.ui.WifiDirectAndPeersTab
+import com.example.ui.launchManageAllFilesSettings
 import com.example.ui.signOut
 import com.example.ui.theme.MyApplicationTheme
 import com.google.firebase.Firebase
@@ -103,6 +113,81 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppContent() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val tempFileEngine = remember(context) { WifiDirectAndFileEngine(context.applicationContext) }
+
+    var hasAllFilesAccess by remember {
+        mutableStateOf(tempFileEngine.hasAllFilesAccessPermission())
+    }
+    var dismissedFirstBootPermissionPrompt by rememberSaveable {
+        mutableStateOf(false)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasAllFilesAccess = tempFileEngine.hasAllFilesAccessPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // First-boot "Manage All Files" permission modal so every device grants storage access right away
+    if (!hasAllFilesAccess && !dismissedFirstBootPermissionPrompt) {
+        AlertDialog(
+            onDismissRequest = { dismissedFirstBootPermissionPrompt = true },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = "Manage All Files Permission",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    text = "Allow \"Manage All Files\" Access",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "SageSaveSync keeps game saves and app folders synchronized at the exact same storage path across all your Android devices (for example, /storage/emulated/0/spice).",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Please grant \"Allow management of all files\" so SageSaveSync can automatically create folders, subfolders, and download synced files on this device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        launchManageAllFilesSettings(context)
+                    },
+                    modifier = Modifier.testTag("first_boot_grant_all_files_button")
+                ) {
+                    Text("Grant All Files Access")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { dismissedFirstBootPermissionPrompt = true },
+                    modifier = Modifier.testTag("first_boot_later_button")
+                ) {
+                    Text("Remind Me Later")
+                }
+            }
+        )
+    }
+
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
 
     DisposableEffect(Unit) {
@@ -125,7 +210,7 @@ fun AppContent() {
     } else {
         val uid = user.uid
         key(uid) {
-            SyncPulseAuthenticatedShell(
+            SageSaveSyncAuthenticatedShell(
                 currentUserId = uid,
                 userEmail = user.email ?: user.displayName ?: "Authenticated Account"
             )
@@ -143,11 +228,12 @@ private data class NavTabItem(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SyncPulseAuthenticatedShell(
+fun SageSaveSyncAuthenticatedShell(
     currentUserId: String,
     userEmail: String
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
@@ -164,15 +250,30 @@ fun SyncPulseAuthenticatedShell(
                 val cloudRepo = SyncCloudRepository(firestore)
                 val localDb = LocalSyncDatabase.getInstance(app)
                 val fileEngine = WifiDirectAndFileEngine(app)
+                val googleDriveClient = GoogleDriveClient(app)
                 SyncViewModel(
                     cloudRepository = cloudRepo,
                     localDao = localDb.localSyncDao(),
                     fileEngine = fileEngine,
+                    googleDriveClient = googleDriveClient,
                     currentUserId = currentUserId
                 )
             }
         }
     )
+
+    // Refresh MANAGE_EXTERNAL_STORAGE permission status and auto-authorize Google Drive when returning to app
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissionState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val syncPairsState by viewModel.syncPairsState.collectAsStateWithLifecycle()
     val cloudFilesState by viewModel.cloudFilesState.collectAsStateWithLifecycle()
@@ -183,6 +284,8 @@ fun SyncPulseAuthenticatedShell(
     val wifiState by viewModel.wifiState.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
     val bannerNotice by viewModel.bannerNotice.collectAsStateWithLifecycle()
+    val driveStatus by viewModel.driveStatus.collectAsStateWithLifecycle()
+    val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val selectedLogLevelFilter by viewModel.selectedLogLevelFilter.collectAsStateWithLifecycle()
     val selectedTransportFilter by viewModel.selectedTransportFilter.collectAsStateWithLifecycle()
     val logSearchQuery by viewModel.logSearchQuery.collectAsStateWithLifecycle()
@@ -268,6 +371,18 @@ fun SyncPulseAuthenticatedShell(
                         }
                     },
                     actions = {
+                        if (!hasAllFilesAccess) {
+                            IconButton(
+                                onClick = { launchManageAllFilesSettings(context) },
+                                modifier = Modifier.testTag("topbar_permissions_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Security,
+                                    contentDescription = "Grant Manage All Files Permission",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { viewModel.syncAllPairsNow() },
                             modifier = Modifier.testTag("topbar_sync_all_button")
@@ -362,7 +477,7 @@ fun SyncPulseAuthenticatedShell(
                     AnimatedVisibility(visible = bannerNotice != null) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -400,13 +515,25 @@ fun SyncPulseAuthenticatedShell(
                                 syncPairsState = syncPairsState,
                                 devicesState = devicesState,
                                 transferProgress = transferProgress,
+                                driveStatus = driveStatus,
+                                hasAllFilesAccess = hasAllFilesAccess,
                                 currentDeviceName = viewModel.currentDeviceName,
+                                fileEngine = viewModel.fileEngine,
+                                onRequestAllFilesAccess = {
+                                    launchManageAllFilesSettings(context)
+                                },
+                                onConnectGoogleDrive = {
+                                    viewModel.authorizeGoogleDrive(context)
+                                },
+                                onGoogleDriveConsentGranted = {
+                                    viewModel.onGoogleDriveConsentResult(context)
+                                },
                                 onSyncAllNow = { viewModel.syncAllPairsNow() },
                                 onSyncSinglePair = { pair -> viewModel.syncSinglePairNow(pair) },
                                 onCreateSyncPair = { name, uri, targetType, policy, direction, auto, sub ->
                                     viewModel.createNewSyncPair(
                                         name = name,
-                                        localUri = uri,
+                                        localUriOrPath = uri,
                                         targetType = targetType,
                                         conflictPolicy = policy,
                                         syncDirection = direction,
@@ -414,7 +541,6 @@ fun SyncPulseAuthenticatedShell(
                                         includeSubfolders = sub
                                     )
                                 },
-                                onCreateSamplePairs = { viewModel.createQuickSamplePairsIfEmpty() },
                                 onUpdateConflictPolicy = { pair, policy ->
                                     viewModel.updatePairConflictPolicy(pair, policy)
                                 },
@@ -431,6 +557,7 @@ fun SyncPulseAuthenticatedShell(
                                 cloudFilesState = cloudFilesState,
                                 localWatchedFiles = localWatchedFiles,
                                 selectedPairId = selectedExplorerPairId,
+                                fileEngine = viewModel.fileEngine,
                                 onSelectPairId = { id -> selectedExplorerPairId = id },
                                 onSaveOrSimulateFileRevision = { pair, relPath, fName, content, origin ->
                                     viewModel.saveOrSimulateFileRevision(

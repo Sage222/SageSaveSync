@@ -1,17 +1,17 @@
 <resources>
-    <string name="app_name">SyncPulse</string>
-    <string name="auth_title">Multi-Device File &amp; Folder Sync</string>
-    <string name="auth_subtitle">Keep folders in sync across all your Android devices via Cloud &amp; Wi-Fi Direct with automatic Keep-Most-Recent conflict resolution and full audit logging.</string>
+    <string name="app_name">SageSaveSync</string>
+    <string name="auth_title">SageSaveSync</string>
+    <string name="auth_subtitle">Sync game saves, app data folders, and files across your Android devices using the exact same storage path via Google Drive &amp; Wi-Fi Direct.</string>
     <string name="sign_in_google">Sign in with Google</string>
-    <string name="tab_dashboard">Sync Pairs</string>
-    <string name="tab_files">File Explorer</string>
+    <string name="tab_dashboard">Folders</string>
+    <string name="tab_files">Files</string>
     <string name="tab_wifi_direct">Wi-Fi Direct</string>
-    <string name="tab_logs">Audit Logs</string>
-    <string name="sync_all_now">Sync All Now</string>
-    <string name="add_sync_pair">New Sync Pair</string>
+    <string name="tab_logs">Activity Log</string>
+    <string name="sync_all_now">Sync All</string>
+    <string name="add_sync_pair">Add Folder</string>
     <string name="keep_most_recent_badge">Keep Most Recent</string>
-    <string name="export_logs">Export Log File</string>
-    <string name="clear_logs">Clear Local Logs</string>
-    <string name="discover_peers">Scan Wi-Fi Direct Peers</string>
-    <string name="start_p2p_server">Host P2P Sync Socket</string>
+    <string name="export_logs">Export Log</string>
+    <string name="clear_logs">Clear Local Log</string>
+    <string name="discover_peers">Scan Wi-Fi Direct</string>
+    <string name="start_p2p_server">Host Local Socket</string>
 </resources>

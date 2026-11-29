@@ -11,9 +11,11 @@ import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Environment
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.security.MessageDigest
 
 data class ScannedFileItem(
@@ -42,7 +45,9 @@ data class ScannedFileItem(
     val lastModifiedEpochMs: Long,
     val sha256Hash: String,
     val localUriOrPath: String,
-    val contentPreview: String
+    val contentPreview: String,
+    val isDirectory: Boolean = false,
+    val rawBytes: ByteArray = ByteArray(0)
 )
 
 data class WifiDirectPeerUi(
@@ -79,7 +84,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
     val wifiState: StateFlow<WifiDirectState> = _wifiState.asStateFlow()
 
     val currentDeviceId: String by lazy {
-        val prefs = appContext.getSharedPreferences("syncpulse_device_prefs", Context.MODE_PRIVATE)
+        val prefs = appContext.getSharedPreferences("sagesavesync_device_prefs", Context.MODE_PRIVATE)
         val existing = prefs.getString("device_id", null)
         if (!existing.isNullOrBlank()) {
             existing
@@ -94,6 +99,85 @@ class WifiDirectAndFileEngine(private val context: Context) {
         val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         val model = Build.MODEL
         if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model"
+    }
+
+    /**
+     * Checks whether the app currently has "Manage All Files" (All Files Access) permission
+     * so it can read/write identical /storage/emulated/0/... paths across multiple devices.
+     */
+    fun hasAllFilesAccessPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Converts an Android SAF URI (like content://com.android.externalstorage.documents/tree/primary%3Aspice)
+     * or relative path into an exact, canonical shared storage path (like /storage/emulated/0/spice)
+     * so Device 1 and Device 2 read and write to the EXACT same folder path!
+     */
+    fun resolveToCanonicalStoragePath(uriOrPath: String): String {
+        val trimmed = uriOrPath.trim()
+        if (trimmed.startsWith("/")) {
+            return trimmed
+        }
+        if (trimmed.startsWith("internal://workspace/")) {
+            val folderKey = trimmed.removePrefix("internal://workspace/")
+            val extRoot = Environment.getExternalStorageDirectory()
+            return if (hasAllFilesAccessPermission() && extRoot != null) {
+                File(extRoot, "SageSaveSync/$folderKey").absolutePath
+            } else {
+                File(getWorkspaceRootDir(), folderKey).absolutePath
+            }
+        }
+        if (trimmed.startsWith("content://")) {
+            try {
+                val uri = Uri.parse(trimmed)
+                val docId = when {
+                    isTreeUri(uri) -> DocumentsContract.getTreeDocumentId(uri)
+                    DocumentsContract.isDocumentUri(appContext, uri) -> DocumentsContract.getDocumentId(uri)
+                    else -> URLDecoder.decode(trimmed.substringAfterLast('/'), "UTF-8")
+                }
+                if (docId.startsWith("primary:")) {
+                    val rel = docId.removePrefix("primary:").trimStart('/')
+                    val base = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+                    return if (rel.isEmpty()) base else "$base/$rel"
+                } else if (docId.contains(":")) {
+                    val split = docId.split(":", limit = 2)
+                    val volume = split[0]
+                    val rel = split.getOrElse(1) { "" }.trimStart('/')
+                    return if (volume.equals("home", ignoreCase = true)) {
+                        val base = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+                        "$base/Documents/$rel".trimEnd('/')
+                    } else {
+                        "/storage/$volume/$rel".trimEnd('/')
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("FileEngine", "Could not decode SAF URI to canonical path: ${e.message}")
+            }
+        }
+        val base = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+        return "$base/${trimmed.trimStart('/')}"
+    }
+
+    /**
+     * Lists subdirectories inside a given storage directory (e.g., /storage/emulated/0)
+     * for the built-in Direct Path Folder Browser.
+     */
+    suspend fun listStorageDirectories(parentPath: String): List<File> = withContext(Dispatchers.IO) {
+        val dir = File(parentPath)
+        if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
+        dir.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() }
+            .orEmpty()
+    }
+
+    fun getPrimaryExternalStoragePath(): String {
+        return Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
     }
 
     fun getWorkspaceRootDir(): File {
@@ -121,19 +205,28 @@ class WifiDirectAndFileEngine(private val context: Context) {
         dir
     }
 
+    /**
+     * Scans a sync folder or file.
+     * Always resolves to the canonical filesystem path first if All Files Access is granted
+     * or if the path exists on disk, ensuring both folders (including empty subfolders!)
+     * and binary/text files are scanned and indexed.
+     */
     suspend fun scanSyncTarget(
-        localUri: String,
+        localUriOrPath: String,
         includeSubfolders: Boolean
     ): List<ScannedFileItem> = withContext(Dispatchers.IO) {
+        val canonicalPath = resolveToCanonicalStoragePath(localUriOrPath)
+        val canonicalFile = File(canonicalPath)
+
         when {
-            localUri.startsWith("internal://workspace/") -> {
-                val folderKey = localUri.removePrefix("internal://workspace/")
-                val folder = File(getWorkspaceRootDir(), folderKey)
-                if (!folder.exists()) folder.mkdirs()
-                scanLocalDirectory(folder, folder, includeSubfolders)
+            canonicalFile.exists() && canonicalFile.isDirectory -> {
+                scanLocalDirectory(canonicalFile, canonicalFile, includeSubfolders)
             }
-            localUri.startsWith("content://") -> {
-                val uri = Uri.parse(localUri)
+            canonicalFile.exists() && canonicalFile.isFile -> {
+                listOf(scanLocalFile(canonicalFile, canonicalFile.parentFile ?: canonicalFile))
+            }
+            localUriOrPath.startsWith("content://") -> {
+                val uri = Uri.parse(localUriOrPath)
                 if (DocumentsContract.isDocumentUri(appContext, uri) && !isTreeUri(uri)) {
                     scanSingleSafDocument(uri)?.let { listOf(it) } ?: emptyList()
                 } else {
@@ -141,21 +234,18 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 }
             }
             else -> {
-                val rawFile = File(localUri)
-                if (rawFile.exists() && rawFile.isDirectory) {
-                    scanLocalDirectory(rawFile, rawFile, includeSubfolders)
-                } else if (rawFile.exists() && rawFile.isFile) {
-                    listOf(scanLocalFile(rawFile, rawFile.parentFile ?: rawFile))
-                } else {
-                    emptyList()
+                // Directory doesn't exist yet on this target device — create it so incoming files can land here!
+                try {
+                    canonicalFile.mkdirs()
+                } catch (_: Exception) {
                 }
+                emptyList()
             }
         }
     }
 
     private fun isTreeUri(uri: Uri): Boolean {
-        val segments = uri.pathSegments
-        return segments.contains("tree")
+        return uri.pathSegments.contains("tree")
     }
 
     private fun scanLocalDirectory(
@@ -166,7 +256,23 @@ class WifiDirectAndFileEngine(private val context: Context) {
         val results = mutableListOf<ScannedFileItem>()
         val children = currentDir.listFiles()?.sortedBy { it.name } ?: return results
         for (child in children) {
+            val relPath = child.relativeTo(rootDir).path.replace("\\", "/").ifBlank { child.name }
             if (child.isDirectory) {
+                // Record the directory entry itself so empty or nested subfolders are created on Device 2!
+                results.add(
+                    ScannedFileItem(
+                        relativePath = relPath,
+                        fileName = child.name,
+                        mimeType = FOLDER_MIME_TYPE,
+                        sizeBytes = 0L,
+                        lastModifiedEpochMs = child.lastModified().coerceAtLeast(1000L),
+                        sha256Hash = "DIR_${relPath.hashCode()}",
+                        localUriOrPath = child.absolutePath,
+                        contentPreview = "$FOLDER_PAYLOAD_PREFIX$relPath",
+                        isDirectory = true,
+                        rawBytes = ByteArray(0)
+                    )
+                )
                 if (includeSubfolders) {
                     results.addAll(scanLocalDirectory(rootDir, child, true))
                 }
@@ -180,12 +286,17 @@ class WifiDirectAndFileEngine(private val context: Context) {
     private fun scanLocalFile(file: File, rootDir: File): ScannedFileItem {
         val relPath = file.relativeTo(rootDir).path.replace("\\", "/").ifBlank { file.name }
         val bytes = try {
-            file.readBytes()
+            // Read up to 520KB for direct inline cloud transfer + full bytes for Drive/P2P
+            if (file.length() <= MAX_INLINE_BINARY_BYTES) {
+                file.readBytes()
+            } else {
+                file.inputStream().use { it.readNBytes(MAX_INLINE_BINARY_BYTES) }
+            }
         } catch (_: Exception) {
             ByteArray(0)
         }
         val sha256 = computeSha256(bytes)
-        val preview = extractTextPreview(file.name, bytes)
+        val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
         return ScannedFileItem(
             relativePath = relPath,
             fileName = file.name,
@@ -194,13 +305,15 @@ class WifiDirectAndFileEngine(private val context: Context) {
             lastModifiedEpochMs = file.lastModified(),
             sha256Hash = sha256,
             localUriOrPath = file.absolutePath,
-            contentPreview = preview
+            contentPreview = encodedPayload,
+            isDirectory = false,
+            rawBytes = bytes
         )
     }
 
     private fun scanSingleSafDocument(uri: Uri): ScannedFileItem? {
         val resolver = appContext.contentResolver
-        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "synced_file.txt"
+        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "synced_file.dat"
         var sizeBytes = 0L
         var lastModified = System.currentTimeMillis()
         val mimeType = resolver.getType(uri) ?: guessMimeType(displayName)
@@ -227,13 +340,13 @@ class WifiDirectAndFileEngine(private val context: Context) {
         }
 
         val bytes = try {
-            resolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+            resolver.openInputStream(uri)?.use { it.readNBytes(MAX_INLINE_BINARY_BYTES) } ?: ByteArray(0)
         } catch (_: Exception) {
             ByteArray(0)
         }
         if (sizeBytes <= 0L) sizeBytes = bytes.size.toLong()
         val sha256 = computeSha256(bytes)
-        val preview = extractTextPreview(displayName, bytes)
+        val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
 
         return ScannedFileItem(
             relativePath = displayName,
@@ -243,7 +356,9 @@ class WifiDirectAndFileEngine(private val context: Context) {
             lastModifiedEpochMs = lastModified,
             sha256Hash = sha256,
             localUriOrPath = uri.toString(),
-            contentPreview = preview
+            contentPreview = encodedPayload,
+            isDirectory = false,
+            rawBytes = bytes
         )
     }
 
@@ -276,29 +391,44 @@ class WifiDirectAndFileEngine(private val context: Context) {
                     val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
                     val modCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                    while (cursor.moveToNext() && results.size < 150) {
+                    while (cursor.moveToNext() && results.size < 250) {
                         val docId = cursor.getString(idCol) ?: continue
                         val name = cursor.getString(nameCol) ?: docId.substringAfterLast('/')
                         val mime = cursor.getString(mimeCol) ?: guessMimeType(name)
                         val size = if (cursor.isNull(sizeCol)) 0L else cursor.getLong(sizeCol)
                         val lastMod = if (cursor.isNull(modCol)) System.currentTimeMillis() else cursor.getLong(modCol)
                         val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            // Record subfolder entry itself so Device 2 creates the subfolder even if empty!
+                            results.add(
+                                ScannedFileItem(
+                                    relativePath = relPath,
+                                    fileName = name,
+                                    mimeType = FOLDER_MIME_TYPE,
+                                    sizeBytes = 0L,
+                                    lastModifiedEpochMs = lastMod,
+                                    sha256Hash = "DIR_${relPath.hashCode()}",
+                                    localUriOrPath = docUri.toString(),
+                                    contentPreview = "$FOLDER_PAYLOAD_PREFIX$relPath",
+                                    isDirectory = true,
+                                    rawBytes = ByteArray(0)
+                                )
+                            )
                             if (includeSubfolders) {
                                 traverse(docId, relPath)
                             }
                         } else {
-                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                             val bytes = try {
                                 resolver.openInputStream(docUri)?.use { stream ->
-                                    stream.readBytes()
+                                    stream.readNBytes(MAX_INLINE_BINARY_BYTES)
                                 } ?: ByteArray(0)
                             } catch (_: Exception) {
                                 ByteArray(0)
                             }
                             val sha = computeSha256(bytes)
-                            val preview = extractTextPreview(name, bytes)
+                            val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
                             results.add(
                                 ScannedFileItem(
                                     relativePath = relPath,
@@ -308,7 +438,9 @@ class WifiDirectAndFileEngine(private val context: Context) {
                                     lastModifiedEpochMs = lastMod,
                                     sha256Hash = sha,
                                     localUriOrPath = docUri.toString(),
-                                    contentPreview = preview
+                                    contentPreview = encodedPayload,
+                                    isDirectory = false,
+                                    rawBytes = bytes
                                 )
                             )
                         }
@@ -323,86 +455,158 @@ class WifiDirectAndFileEngine(private val context: Context) {
         return results
     }
 
+    /**
+     * Writes a folder or file (binary or text) to the EXACT same canonical path on the device
+     * (e.g., /storage/emulated/0/spice/subfolder and /storage/emulated/0/spice/save1.dat).
+     */
+    suspend fun writeLocalFileOrDirectory(
+        pairLocalUriOrPath: String,
+        relativePath: String,
+        fileName: String,
+        mimeType: String,
+        rawBytes: ByteArray,
+        targetLastModifiedEpochMs: Long
+    ): ScannedFileItem? = withContext(Dispatchers.IO) {
+        val canonicalBase = resolveToCanonicalStoragePath(pairLocalUriOrPath)
+        val rootDir = File(canonicalBase)
+        val isDir = mimeType == FOLDER_MIME_TYPE
+
+        try {
+            if (!rootDir.exists()) {
+                rootDir.mkdirs()
+            }
+            val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
+            val targetFile = File(rootDir, cleanRelPath)
+
+            if (isDir) {
+                targetFile.mkdirs()
+                targetFile.setLastModified(targetLastModifiedEpochMs)
+                return@withContext ScannedFileItem(
+                    relativePath = cleanRelPath,
+                    fileName = fileName,
+                    mimeType = FOLDER_MIME_TYPE,
+                    sizeBytes = 0L,
+                    lastModifiedEpochMs = targetLastModifiedEpochMs,
+                    sha256Hash = "DIR_${cleanRelPath.hashCode()}",
+                    localUriOrPath = targetFile.absolutePath,
+                    contentPreview = "$FOLDER_PAYLOAD_PREFIX$cleanRelPath",
+                    isDirectory = true,
+                    rawBytes = ByteArray(0)
+                )
+            } else {
+                targetFile.parentFile?.mkdirs()
+                targetFile.writeBytes(rawBytes)
+                targetFile.setLastModified(targetLastModifiedEpochMs)
+                return@withContext scanLocalFile(targetFile, rootDir)
+            }
+        } catch (directError: Exception) {
+            Log.w("FileEngine", "Direct File write to $canonicalBase/$relativePath failed (${directError.message}), trying fallback")
+            // Fallback to app external files or internal workspace if user hasn't toggled All Files Access yet
+            try {
+                val fallbackRoot = File(
+                    appContext.getExternalFilesDir(null) ?: getWorkspaceRootDir(),
+                    canonicalBase.substringAfterLast('/').ifBlank { "synced_folder" }
+                )
+                fallbackRoot.mkdirs()
+                val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
+                val targetFile = File(fallbackRoot, cleanRelPath)
+                if (isDir) {
+                    targetFile.mkdirs()
+                    return@withContext ScannedFileItem(
+                        relativePath = cleanRelPath,
+                        fileName = fileName,
+                        mimeType = FOLDER_MIME_TYPE,
+                        sizeBytes = 0L,
+                        lastModifiedEpochMs = targetLastModifiedEpochMs,
+                        sha256Hash = "DIR_${cleanRelPath.hashCode()}",
+                        localUriOrPath = targetFile.absolutePath,
+                        contentPreview = "$FOLDER_PAYLOAD_PREFIX$cleanRelPath",
+                        isDirectory = true,
+                        rawBytes = ByteArray(0)
+                    )
+                } else {
+                    targetFile.parentFile?.mkdirs()
+                    targetFile.writeBytes(rawBytes)
+                    targetFile.setLastModified(targetLastModifiedEpochMs)
+                    return@withContext scanLocalFile(targetFile, fallbackRoot)
+                }
+            } catch (e2: Exception) {
+                Log.e("FileEngine", "Fallback write also failed for $relativePath", e2)
+                return@withContext null
+            }
+        }
+    }
+
+    /**
+     * Convenience wrapper for writing text edits from the in-app File Editor.
+     */
     suspend fun writeLocalFileContent(
         pairLocalUri: String,
         relativePath: String,
         fileName: String,
         content: String,
         targetLastModifiedEpochMs: Long
-    ): ScannedFileItem? = withContext(Dispatchers.IO) {
-        try {
-            if (pairLocalUri.startsWith("internal://workspace/")) {
-                val folderKey = pairLocalUri.removePrefix("internal://workspace/")
-                val rootDir = File(getWorkspaceRootDir(), folderKey)
-                if (!rootDir.exists()) rootDir.mkdirs()
-                val targetFile = File(rootDir, relativePath.ifBlank { fileName })
-                targetFile.parentFile?.mkdirs()
-                targetFile.writeText(content)
-                targetFile.setLastModified(targetLastModifiedEpochMs)
-                scanLocalFile(targetFile, rootDir)
-            } else if (pairLocalUri.startsWith("content://")) {
-                val uri = Uri.parse(pairLocalUri)
-                val resolver = appContext.contentResolver
-                if (isTreeUri(uri)) {
-                    val treeDocId = DocumentsContract.getTreeDocumentId(uri)
-                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(uri, treeDocId)
-                    // Try finding existing child first
-                    val existing = scanSafDocumentTree(uri, true)
-                        .firstOrNull { it.relativePath == relativePath || it.fileName == fileName }
-                    val targetDocUri = if (existing != null) {
-                        Uri.parse(existing.localUriOrPath)
-                    } else {
-                        DocumentsContract.createDocument(
-                            resolver,
-                            parentUri,
-                            guessMimeType(fileName),
-                            fileName
-                        )
-                    }
-                    if (targetDocUri != null) {
-                        resolver.openOutputStream(targetDocUri, "wt")?.use { out ->
-                            out.write(content.toByteArray(Charsets.UTF_8))
-                        }
-                        val bytes = content.toByteArray(Charsets.UTF_8)
-                        ScannedFileItem(
-                            relativePath = relativePath.ifBlank { fileName },
-                            fileName = fileName,
-                            mimeType = guessMimeType(fileName),
-                            sizeBytes = bytes.size.toLong(),
-                            lastModifiedEpochMs = targetLastModifiedEpochMs,
-                            sha256Hash = computeSha256(bytes),
-                            localUriOrPath = targetDocUri.toString(),
-                            contentPreview = content.take(65536)
-                        )
-                    } else null
-                } else {
-                    resolver.openOutputStream(uri, "wt")?.use { out ->
-                        out.write(content.toByteArray(Charsets.UTF_8))
-                    }
-                    val bytes = content.toByteArray(Charsets.UTF_8)
-                    ScannedFileItem(
-                        relativePath = relativePath.ifBlank { fileName },
-                        fileName = fileName,
-                        mimeType = guessMimeType(fileName),
-                        sizeBytes = bytes.size.toLong(),
-                        lastModifiedEpochMs = targetLastModifiedEpochMs,
-                        sha256Hash = computeSha256(bytes),
-                        localUriOrPath = uri.toString(),
-                        contentPreview = content.take(65536)
-                    )
-                }
-            } else {
-                val rootDir = File(getWorkspaceRootDir(), "fallback_sync")
-                if (!rootDir.exists()) rootDir.mkdirs()
-                val targetFile = File(rootDir, relativePath.ifBlank { fileName })
-                targetFile.parentFile?.mkdirs()
-                targetFile.writeText(content)
-                targetFile.setLastModified(targetLastModifiedEpochMs)
-                scanLocalFile(targetFile, rootDir)
+    ): ScannedFileItem? {
+        return writeLocalFileOrDirectory(
+            pairLocalUriOrPath = pairLocalUri,
+            relativePath = relativePath,
+            fileName = fileName,
+            mimeType = guessMimeType(fileName),
+            rawBytes = content.toByteArray(Charsets.UTF_8),
+            targetLastModifiedEpochMs = targetLastModifiedEpochMs
+        )
+    }
+
+    /**
+     * Encodes an optional Google Drive File ID + raw binary bytes into a compact Base64 envelope
+     * so both Google Drive AND direct binary replication work seamlessly for any file type.
+     */
+    fun encodePayloadEnvelope(driveFileId: String, bytes: ByteArray): String {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return "$BINARY_PAYLOAD_PREFIX$driveFileId|$b64"
+    }
+
+    /**
+     * Extracts the Google Drive File ID (if present) from a payload envelope.
+     */
+    fun extractDriveFileId(contentPreview: String): String {
+        if (!contentPreview.startsWith(BINARY_PAYLOAD_PREFIX)) return ""
+        val remainder = contentPreview.removePrefix(BINARY_PAYLOAD_PREFIX)
+        return remainder.substringBefore('|', "")
+    }
+
+    /**
+     * Decodes raw binary bytes from a payload envelope (or plain text if legacy).
+     */
+    fun decodeRawBytesFromEnvelope(contentPreview: String): ByteArray {
+        if (contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) return ByteArray(0)
+        if (contentPreview.startsWith(BINARY_PAYLOAD_PREFIX)) {
+            val b64 = contentPreview.removePrefix(BINARY_PAYLOAD_PREFIX).substringAfter('|', "")
+            return try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                ByteArray(0)
             }
-        } catch (e: Exception) {
-            Log.e("FileEngine", "Failed writing synced file $relativePath", e)
-            null
+        }
+        return contentPreview.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Formats a human-readable text preview from a payload envelope for UI display.
+     */
+    fun formatReadablePreview(fileName: String, mimeType: String, contentPreview: String): String {
+        if (mimeType == FOLDER_MIME_TYPE || contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) {
+            return "[Directory / Subfolder]"
+        }
+        val bytes = decodeRawBytesFromEnvelope(contentPreview)
+        val driveId = extractDriveFileId(contentPreview)
+        val drivePrefix = if (driveId.isNotBlank()) "[Google Drive ID: $driveId] " else ""
+        if (bytes.isEmpty()) return "${drivePrefix}[Empty file • 0 bytes]"
+        val isText = bytes.take(256).none { it == 0.toByte() }
+        return if (isText) {
+            drivePrefix + String(bytes, 0, minOf(bytes.size, 500), Charsets.UTF_8)
+        } else {
+            "${drivePrefix}[Binary Data / Game Save • ${bytes.size} bytes]"
         }
     }
 
@@ -412,27 +616,6 @@ class WifiDirectAndFileEngine(private val context: Context) {
         return hashBytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun extractTextPreview(fileName: String, bytes: ByteArray): String {
-        if (bytes.isEmpty()) return ""
-        val lower = fileName.lowercase()
-        val isTextLike = lower.endsWith(".txt") ||
-            lower.endsWith(".md") ||
-            lower.endsWith(".json") ||
-            lower.endsWith(".csv") ||
-            lower.endsWith(".xml") ||
-            lower.endsWith(".kt") ||
-            lower.endsWith(".log") ||
-            lower.endsWith(".yaml") ||
-            lower.endsWith(".yml") ||
-            lower.endsWith(".html") ||
-            lower.endsWith(".properties")
-        return if (isTextLike || bytes.take(512).none { it == 0.toByte() }) {
-            String(bytes, 0, minOf(bytes.size, 32768), Charsets.UTF_8)
-        } else {
-            "[Binary File • ${bytes.size} bytes • SHA-256 verified]"
-        }
-    }
-
     fun guessMimeType(fileName: String): String {
         val lower = fileName.lowercase()
         return when {
@@ -440,10 +623,12 @@ class WifiDirectAndFileEngine(private val context: Context) {
             lower.endsWith(".txt") || lower.endsWith(".log") -> "text/plain"
             lower.endsWith(".json") -> "application/json"
             lower.endsWith(".csv") -> "text/csv"
+            lower.endsWith(".xml") -> "application/xml"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".pdf") -> "application/pdf"
-            else -> "text/plain"
+            lower.endsWith(".zip") -> "application/zip"
+            else -> "application/octet-stream"
         }
     }
 
@@ -473,7 +658,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
     fun initializeWifiDirect() {
         val manager = wifiP2pManager ?: run {
             _wifiState.value = _wifiState.value.copy(
-                connectionStatus = "Wi-Fi Direct hardware service unavailable on this device; LAN & Cloud P2P active"
+                connectionStatus = "Wi-Fi Direct hardware service unavailable; LAN & Google Drive sync active"
             )
             return
         }
@@ -498,9 +683,9 @@ class WifiDirectAndFileEngine(private val context: Context) {
                                 isWifiP2pEnabled = enabled,
                                 localIpAddress = resolveLocalIpv4Address(),
                                 connectionStatus = if (enabled) {
-                                    "Wi-Fi Direct radio enabled • Ready to scan peers"
+                                    "Wi-Fi Direct active • Ready to scan peers"
                                 } else {
-                                    "Wi-Fi Direct radio off • LAN Socket & Cloud Sync active"
+                                    "Wi-Fi Direct off • LAN Socket & Google Drive Sync active"
                                 }
                             )
                         }
@@ -561,7 +746,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 localIpAddress = resolveLocalIpv4Address(),
                 connectionStatus = "LAN TCP P2P active on ${_wifiState.value.localIpAddress}:8988"
             )
-            onResult(false, "Wi-Fi P2P service unavailable on emulator; LAN TCP socket & Cloud sync ready.")
+            onResult(false, "Wi-Fi P2P service unavailable; LAN TCP socket & Google Drive sync ready.")
             return
         }
         _wifiState.value = _wifiState.value.copy(
@@ -580,16 +765,16 @@ class WifiDirectAndFileEngine(private val context: Context) {
 
             override fun onFailure(reasonCode: Int) {
                 val reason = when (reasonCode) {
-                    WifiP2pManager.P2P_UNSUPPORTED -> "P2P unsupported on this virtual radio"
-                    WifiP2pManager.BUSY -> "Wi-Fi Direct framework busy"
-                    else -> "Error code $reasonCode"
+                    WifiP2pManager.P2P_UNSUPPORTED -> "P2P unsupported on radio"
+                    WifiP2pManager.BUSY -> "Wi-Fi Direct busy"
+                    else -> "Code $reasonCode"
                 }
                 _wifiState.value = _wifiState.value.copy(
                     isDiscovering = false,
                     localIpAddress = resolveLocalIpv4Address(),
                     connectionStatus = "Direct TCP Socket ready at ${resolveLocalIpv4Address()}:8988 ($reason)"
                 )
-                onResult(false, "Wi-Fi Direct radio returned: $reason. Direct IP Socket & Cloud Sync remain active.")
+                onResult(false, "Wi-Fi Direct radio returned: $reason. Direct IP Socket & Google Drive Sync active.")
             }
         })
     }
@@ -658,16 +843,20 @@ class WifiDirectAndFileEngine(private val context: Context) {
                             val incomingFiles = mutableListOf<ScannedFileItem>()
                             for (i in 0 until filesArray.length()) {
                                 val fObj = filesArray.getJSONObject(i)
+                                val preview = fObj.optString("contentPreview")
+                                val mime = fObj.optString("mimeType", "application/octet-stream")
                                 incomingFiles.add(
                                     ScannedFileItem(
                                         relativePath = fObj.optString("relativePath"),
                                         fileName = fObj.optString("fileName"),
-                                        mimeType = fObj.optString("mimeType", "text/plain"),
+                                        mimeType = mime,
                                         sizeBytes = fObj.optLong("sizeBytes", 0L),
                                         lastModifiedEpochMs = fObj.optLong("lastModifiedEpochMs", System.currentTimeMillis()),
                                         sha256Hash = fObj.optString("sha256Hash"),
                                         localUriOrPath = "p2p://$peerDevice/${fObj.optString("relativePath")}",
-                                        contentPreview = fObj.optString("contentPreview")
+                                        contentPreview = preview,
+                                        isDirectory = mime == FOLDER_MIME_TYPE,
+                                        rawBytes = decodeRawBytesFromEnvelope(preview)
                                     )
                                 )
                             }
@@ -732,7 +921,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 val ackJson = JSONObject(ackLine)
                 val receiverName = ackJson.optString("receiverDevice", targetHostIp)
                 val applied = ackJson.optInt("appliedFiles", files.size)
-                Result.success("Transferred ${files.size} file(s) to $receiverName ($applied updated via Keep-Most-Recent)")
+                Result.success("Transferred ${files.size} item(s) to $receiverName ($applied updated via Keep-Most-Recent)")
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -759,5 +948,12 @@ class WifiDirectAndFileEngine(private val context: Context) {
         WifiP2pDevice.FAILED -> "Failed"
         WifiP2pDevice.UNAVAILABLE -> "Unavailable"
         else -> "Discovered"
+    }
+
+    companion object {
+        const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+        const val FOLDER_PAYLOAD_PREFIX = "DIR_ENTRY:"
+        const val BINARY_PAYLOAD_PREFIX = "B64:"
+        const val MAX_INLINE_BINARY_BYTES = 520_000
     }
 }

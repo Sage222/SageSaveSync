@@ -2,38 +2,45 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Obsidian Telemetry Dark Palette (Primary Direction)
-val ObsidianBackground = Color(0xFF0A1120)
-val ObsidianSurface = Color(0xFF111C33)
-val ObsidianSurfaceElevated = Color(0xFF182644)
-val ObsidianSurfaceVariant = Color(0xFF1E2F53)
+// Classic Google Drive Dark Theme Palette
+val DriveDarkBackground = Color(0xFF131314)
+val DriveDarkSurface = Color(0xFF1E1F20)
+val DriveDarkSurfaceElevated = Color(0xFF28292A)
+val DriveDarkSurfaceVariant = Color(0xFF333537)
 
-val CyanPulse = Color(0xFF06B6D4)
-val CyanPulseLight = Color(0xFF22D3EE)
-val CyanPulseContainer = Color(0xFF083344)
+val DriveBluePrimary = Color(0xFFA8C7FA)
+val DriveBlueOnPrimary = Color(0xFF062E6F)
+val DriveBlueContainer = Color(0xFF0842A0)
+val DriveBlueOnContainer = Color(0xFFD3E3FD)
 
-val EmeraldSync = Color(0xFF10B981)
-val EmeraldSyncLight = Color(0xFF34D399)
-val EmeraldSyncContainer = Color(0xFF064E3B)
+val DriveGreenSecondary = Color(0xFF81C995)
+val DriveGreenOnSecondary = Color(0xFF0A3818)
+val DriveGreenContainer = Color(0xFF0F5223)
+val DriveGreenOnContainer = Color(0xFFC4EED0)
 
-val AmberConflict = Color(0xFFF59E0B)
-val AmberConflictContainer = Color(0xFF451A03)
+val DriveYellowWarning = Color(0xFFFDD663)
+val DriveYellowContainer = Color(0xFF594300)
 
-val CoralError = Color(0xFFF43F5E)
-val CoralErrorContainer = Color(0xFF4C0519)
+val DriveRedError = Color(0xFFF28B82)
+val DriveRedContainer = Color(0xFF601410)
 
-val VioletDirect = Color(0xFF8B5CF6)
-val VioletDirectContainer = Color(0xFF2E1065)
+val DriveTextPrimary = Color(0xFFE3E3E3)
+val DriveTextSecondary = Color(0xFFC4C7C5)
+val DriveOutline = Color(0xFF444746)
 
-val TextPrimaryDark = Color(0xFFF8FAFC)
-val TextSecondaryDark = Color(0xFF94A3B8)
-val BorderSubtleDark = Color(0xFF263859)
+// Backward-compatible semantic aliases used across screens
+val CyanPulse = DriveBluePrimary
+val EmeraldSync = DriveGreenSecondary
+val AmberConflict = DriveYellowWarning
+val CoralError = DriveRedError
+val VioletDirect = Color(0xFFC58AF9)
+val VioletDirectContainer = Color(0xFF4A148C)
 
-// High-Contrast Daylight Palette
-val DaylightBackground = Color(0xFFF4F7FB)
+// Light mode tokens
+val DaylightBackground = Color(0xFFF8F9FA)
 val DaylightSurface = Color(0xFFFFFFFF)
-val DaylightSurfaceVariant = Color(0xFFE2E8F0)
-val CyanDeepLight = Color(0xFF0284C7)
-val EmeraldDeepLight = Color(0xFF059669)
-val TextPrimaryLight = Color(0xFF0F172A)
-val TextSecondaryLight = Color(0xFF475569)
+val DaylightSurfaceVariant = Color(0xFFE8EAED)
+val CyanDeepLight = Color(0xFF1A73E8)
+val EmeraldDeepLight = Color(0xFF1E8E3E)
+val TextPrimaryLight = Color(0xFF202124)
+val TextSecondaryLight = Color(0xFF5F6368)

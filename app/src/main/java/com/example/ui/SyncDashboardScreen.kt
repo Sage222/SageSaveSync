@@ -3,9 +3,9 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,20 +25,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.EditNote
-import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.WifiTethering
@@ -46,12 +46,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -63,6 +63,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,33 +71,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.data.CloudSyncFile
 import com.example.data.ConflictPolicy
+import com.example.data.GoogleDriveStatus
 import com.example.data.LocalWatchedFileEntity
 import com.example.data.SyncDevice
 import com.example.data.SyncDirection
 import com.example.data.SyncPair
 import com.example.data.SyncTargetType
 import com.example.data.UiState
+import com.example.data.WifiDirectAndFileEngine
 import com.example.ui.theme.AmberConflict
-import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldSync
+import java.io.File
 
 @Composable
 fun SyncPairsDashboardTab(
     syncPairsState: UiState<List<SyncPair>>,
     devicesState: UiState<List<SyncDevice>>,
     transferProgress: ActiveTransferProgress,
+    driveStatus: GoogleDriveStatus,
+    hasAllFilesAccess: Boolean,
+    fileEngine: WifiDirectAndFileEngine,
     currentDeviceName: String,
+    onRequestAllFilesAccess: () -> Unit,
+    onConnectGoogleDrive: () -> Unit,
+    onGoogleDriveConsentGranted: () -> Unit,
     onSyncAllNow: () -> Unit,
     onSyncSinglePair: (SyncPair) -> Unit,
     onCreateSyncPair: (
@@ -108,13 +113,18 @@ fun SyncPairsDashboardTab(
         autoSync: Boolean,
         includeSubfolders: Boolean
     ) -> Unit,
-    onCreateSamplePairs: () -> Unit,
     onUpdateConflictPolicy: (SyncPair, ConflictPolicy) -> Unit,
     onToggleAutoSync: (SyncPair) -> Unit,
     onDeletePair: (SyncPair) -> Unit,
     onOpenPairInExplorer: (SyncPair) -> Unit
 ) {
     var showAddPairDialog by remember { mutableStateOf(false) }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        onGoogleDriveConsentGranted()
+    }
 
     val pairs = (syncPairsState as? UiState.Success)?.data.orEmpty()
     val devices = (devicesState as? UiState.Success)?.data.orEmpty()
@@ -125,13 +135,61 @@ fun SyncPairsDashboardTab(
         modifier = Modifier
             .fillMaxSize()
             .testTag("sync_pairs_dashboard_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Hero Telemetry Card
+        // 1. Permission Warning Banner if Manage All Files is not granted yet on this device
+        if (!hasAllFilesAccess) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LockOpen,
+                                contentDescription = "Permission required",
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Permission Needed: 'Manage All Files'",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = "Grant 'Allow management of all files' so SageSaveSync can automatically create and sync identical folder paths (such as /storage/emulated/0/spice) on this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Button(
+                            onClick = onRequestAllFilesAccess,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("dashboard_grant_all_files_button")
+                        ) {
+                            Text("Grant 'Manage All Files' Permission")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Classic Google Drive Dark Theme Summary & Action Bar
         item {
             Card(
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 ),
@@ -139,204 +197,192 @@ fun SyncPairsDashboardTab(
                     .fillMaxWidth()
                     .border(
                         width = 1.dp,
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(24.dp)
+                        color = MaterialTheme.colorScheme.outline,
+                        shape = RoundedCornerShape(12.dp)
                     )
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(145.dp)
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.img_sync_hero_1795933687518),
-                            contentDescription = "SyncPulse Multi-Device Telemetry",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            MaterialTheme.colorScheme.background.copy(alpha = 0.25f),
-                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
-                                        )
-                                    )
-                                )
-                        )
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(16.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = EmeraldSync.copy(alpha = 0.2f),
-                                    modifier = Modifier.border(
-                                        1.dp,
-                                        EmeraldSync.copy(alpha = 0.6f),
-                                        RoundedCornerShape(50)
-                                    )
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.History,
-                                            contentDescription = "Keep Most Recent Active",
-                                            tint = EmeraldSync,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Text(
-                                            text = "KEEP MOST RECENT FILE ACTIVE",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = EmeraldSync,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
+                            Icon(
+                                imageVector = Icons.Default.CloudQueue,
+                                contentDescription = "Google Drive Status",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Google Drive Backend (/SageSaveSync)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = driveStatus.statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+
+                        if (driveStatus.pendingConsentIntent != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    val req = IntentSenderRequest.Builder(
+                                        driveStatus.pendingConsentIntent.intentSender
+                                    ).build()
+                                    driveConsentLauncher.launch(req)
+                                },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Grant Drive")
+                            }
+                        } else if (!driveStatus.isConnected) {
+                            TextButton(onClick = onConnectGoogleDrive) {
+                                Text("Connect Drive")
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
                             Text(
-                                text = "Device: $currentDeviceName",
-                                style = MaterialTheme.typography.titleLarge,
+                                text = "Device",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = currentDeviceName,
+                                style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Folders / Items",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${pairs.size} folders • $totalFiles items (${SyncViewModel.formatBytes(totalBytes)})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "Fleet",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${devices.size.coerceAtLeast(1)} device(s)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.secondary
                             )
                         }
                     }
 
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        // Telemetry Pill Row
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    // Active Sync Progress Bar
+                    AnimatedVisibility(visible = transferProgress.isSyncing) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            TelemetryMetricTile(
-                                label = "SYNC PAIRS",
-                                value = "${pairs.size}",
-                                subtext = "${devices.size.coerceAtLeast(1)} device(s)",
-                                modifier = Modifier.weight(1f)
-                            )
-                            TelemetryMetricTile(
-                                label = "TRACKED FILES",
-                                value = "$totalFiles",
-                                subtext = SyncViewModel.formatBytes(totalBytes),
-                                modifier = Modifier.weight(1f)
-                            )
-                            TelemetryMetricTile(
-                                label = "CONFLICT MODE",
-                                value = "Newest",
-                                subtext = "SHA-256 + Epoch",
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-
-                        // Live Sync Progress Banner
-                        AnimatedVisibility(visible = transferProgress.isSyncing) {
-                            Column(
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = transferProgress.statusMessage,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${transferProgress.processedFiles}/${transferProgress.totalFiles}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = {
+                                    if (transferProgress.totalFiles > 0) {
+                                        transferProgress.processedFiles.toFloat() / transferProgress.totalFiles.toFloat()
+                                    } else 0.5f
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                                        RoundedCornerShape(14.dp)
-                                    )
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = transferProgress.statusMessage,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                    Text(
-                                        text = "${transferProgress.processedFiles}/${transferProgress.totalFiles}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                LinearProgressIndicator(
-                                    progress = {
-                                        if (transferProgress.totalFiles > 0) {
-                                            transferProgress.processedFiles.toFloat() / transferProgress.totalFiles.toFloat()
-                                        } else 0.5f
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(50))
-                                )
-                            }
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onSyncAllNow,
+                            enabled = !transferProgress.isSyncing,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("sync_all_now_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Sync,
+                                contentDescription = "Sync All",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sync All Folders")
                         }
 
-                        // Primary Action Buttons
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        OutlinedButton(
+                            onClick = { showAddPairDialog = true },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("new_sync_pair_button")
                         ) {
-                            Button(
-                                onClick = onSyncAllNow,
-                                enabled = !transferProgress.isSyncing,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("sync_all_now_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Sync,
-                                    contentDescription = "Sync All Now",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Sync All Now",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = { showAddPairDialog = true },
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("new_sync_pair_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Add Sync Pair",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Choose Folder / File",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add Folder",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add Folder")
                         }
                     }
                 }
             }
         }
 
-        // 2. Loading / Error / Empty states for Sync Pairs
+        // 3. Synced Folders List
         when (syncPairsState) {
             is UiState.Loading -> {
                 item {
@@ -357,7 +403,7 @@ fun SyncPairsDashboardTab(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer
                         ),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
@@ -373,41 +419,70 @@ fun SyncPairsDashboardTab(
             is UiState.Success -> {
                 if (pairs.isEmpty()) {
                     item {
-                        EmptySyncPairsCard(
-                            onChooseFolderOrFile = { showAddPairDialog = true },
-                            onLoadStarterWorkspaces = onCreateSamplePairs
-                        )
-                    }
-                } else {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Configured Sync Folders & Files (${pairs.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            TextButton(
-                                onClick = { showAddPairDialog = true },
-                                modifier = Modifier.testTag("header_add_pair_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CreateNewFolder,
-                                    contentDescription = "Add Pair",
-                                    modifier = Modifier.size(18.dp)
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surface
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(12.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Add Folder/File")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "No Sync Folders Added Yet",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Tap 'Add Folder' to pick a folder from device storage (such as /storage/emulated/0/spice). SageSaveSync will create and keep the exact same folder path in sync on all your signed-in devices.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = { showAddPairDialog = true },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.testTag("empty_choose_folder_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CreateNewFolder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Select Folder to Sync")
+                                }
                             }
                         }
                     }
+                } else {
+                    item {
+                        Text(
+                            text = "Synced Folders (${pairs.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
 
                     items(pairs, key = { it.id }) { pair ->
+                        val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
+                        val existsLocally = remember(canonicalPath, pair.updatedAt) {
+                            File(canonicalPath).exists()
+                        }
                         SyncPairCard(
                             pair = pair,
+                            canonicalPath = canonicalPath,
+                            existsLocally = existsLocally,
                             onSyncNow = { onSyncSinglePair(pair) },
                             onPolicyChanged = { newPolicy -> onUpdateConflictPolicy(pair, newPolicy) },
                             onToggleAutoSync = { onToggleAutoSync(pair) },
@@ -422,146 +497,21 @@ fun SyncPairsDashboardTab(
 
     if (showAddPairDialog) {
         AddSyncPairDialog(
+            fileEngine = fileEngine,
             onDismiss = { showAddPairDialog = false },
-            onConfirm = { name, uri, targetType, conflictPolicy, direction, autoSync, subfolders ->
+            onConfirm = { name, path, targetType, conflictPolicy, direction, autoSync, subfolders ->
                 showAddPairDialog = false
-                onCreateSyncPair(name, uri, targetType, conflictPolicy, direction, autoSync, subfolders)
+                onCreateSyncPair(name, path, targetType, conflictPolicy, direction, autoSync, subfolders)
             }
         )
-    }
-}
-
-@Composable
-private fun TelemetryMetricTile(
-    label: String,
-    value: String,
-    subtext: String,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier
-            .background(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                shape = RoundedCornerShape(14.dp)
-            )
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
-        )
-        Text(
-            text = subtext,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun EmptySyncPairsCard(
-    onChooseFolderOrFile: () -> Unit,
-    onLoadStarterWorkspaces: () -> Unit
-) {
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                RoundedCornerShape(22.dp)
-            )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FolderOpen,
-                    contentDescription = "Choose sync folders",
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
-            Text(
-                text = "Choose Files or Folders to Keep in Sync",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = "Select any folder or file from your device storage using Android Storage Access Framework, or initialize two ready-to-sync workspace folders with Keep-Most-Recent conflict resolution enabled.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onChooseFolderOrFile,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("empty_choose_folder_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.FolderOpen,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Pick Folder / File")
-                }
-
-                OutlinedButton(
-                    onClick = onLoadStarterWorkspaces,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("empty_seed_workspaces_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Load Demo Folders")
-                }
-            }
-        }
     }
 }
 
 @Composable
 private fun SyncPairCard(
     pair: SyncPair,
+    canonicalPath: String,
+    existsLocally: Boolean,
     onSyncNow: () -> Unit,
     onPolicyChanged: (ConflictPolicy) -> Unit,
     onToggleAutoSync: () -> Unit,
@@ -570,11 +520,10 @@ private fun SyncPairCard(
 ) {
     val policy = ConflictPolicy.fromRaw(pair.conflictPolicy)
     val targetType = SyncTargetType.fromRaw(pair.targetType)
-    val direction = SyncDirection.fromRaw(pair.syncDirection)
     var showPolicySelector by remember { mutableStateOf(false) }
 
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
         ),
@@ -582,20 +531,16 @@ private fun SyncPairCard(
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = if (policy == ConflictPolicy.KEEP_MOST_RECENT) {
-                    CyanPulse.copy(alpha = 0.45f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                },
-                shape = RoundedCornerShape(20.dp)
+                color = MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(12.dp)
             )
             .testTag("sync_pair_card_${pair.id}")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -607,20 +552,12 @@ private fun SyncPairCard(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderOpen,
-                            contentDescription = pair.name,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = pair.name,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp)
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = pair.name,
@@ -628,11 +565,14 @@ private fun SyncPairCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = pair.localUri,
+                            text = "Device Path: $canonicalPath",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Google Drive: /SageSaveSync/${pair.name} • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            color = if (existsLocally) EmeraldSync else AmberConflict
                         )
                     }
                 }
@@ -643,13 +583,12 @@ private fun SyncPairCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = "Delete sync pair",
+                        contentDescription = "Remove folder",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // Badges Row: Keep Most Recent + Transport + File Stats
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -662,27 +601,19 @@ private fun SyncPairCard(
                     label = {
                         Text(
                             text = policy.badgeText,
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelSmall
                         )
                     },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Default.History,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                     },
                     colors = AssistChipDefaults.assistChipColors(
-                        containerColor = if (policy == ConflictPolicy.KEEP_MOST_RECENT) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        },
-                        labelColor = if (policy == ConflictPolicy.KEEP_MOST_RECENT) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        labelColor = MaterialTheme.colorScheme.onSurface
                     ),
                     modifier = Modifier.testTag("policy_chip_${pair.id}")
                 )
@@ -691,7 +622,17 @@ private fun SyncPairCard(
                     onClick = onInspectFiles,
                     label = {
                         Text(
-                            text = "${targetType.label} • ${direction.label}",
+                            text = "${pair.fileCount} items • ${SyncViewModel.formatBytes(pair.totalBytes)}",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                )
+
+                AssistChip(
+                    onClick = onInspectFiles,
+                    label = {
+                        Text(
+                            text = targetType.label,
                             style = MaterialTheme.typography.labelSmall
                         )
                     },
@@ -707,32 +648,21 @@ private fun SyncPairCard(
                         )
                     }
                 )
-
-                AssistChip(
-                    onClick = onInspectFiles,
-                    label = {
-                        Text(
-                            text = "${pair.fileCount} files • ${SyncViewModel.formatBytes(pair.totalBytes)}",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                )
             }
 
-            // Expandable Conflict Policy Picker on Card
             AnimatedVisibility(visible = showPolicySelector) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            RoundedCornerShape(12.dp)
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            RoundedCornerShape(8.dp)
                         )
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "Conflict Resolution Rule (Tap to change):",
+                        text = "Conflict Rule:",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -740,30 +670,25 @@ private fun SyncPairCard(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable {
                                     onPolicyChanged(option)
                                     showPolicySelector = false
                                 }
-                                .padding(8.dp),
+                                .padding(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = if (option == policy) {
-                                    Icons.Default.CheckCircle
-                                } else {
-                                    Icons.Default.History
-                                },
+                                imageVector = if (option == policy) Icons.Default.CheckCircle else Icons.Default.History,
                                 contentDescription = option.label,
                                 tint = if (option == policy) EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = option.label,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
                                     text = option.description,
@@ -776,7 +701,6 @@ private fun SyncPairCard(
                 }
             }
 
-            // Bottom Action Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -794,11 +718,10 @@ private fun SyncPairCard(
                     Column {
                         Text(
                             text = if (pair.autoSync) "Auto-Sync On" else "Manual Sync",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            style = MaterialTheme.typography.labelLarge
                         )
                         Text(
-                            text = "Status: ${pair.lastSyncStatus} (${pair.lastSyncedDeviceName.ifBlank { "Ready" }})",
+                            text = "${pair.lastSyncStatus} • ${pair.lastSyncedDeviceName.ifBlank { "Ready" }}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -808,32 +731,20 @@ private fun SyncPairCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onInspectFiles,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("inspect_files_button_${pair.id}")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Description,
-                            contentDescription = "Files",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Files")
+                        Text("View Files")
                     }
 
                     Button(
                         onClick = onSyncNow,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("sync_now_button_${pair.id}")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Sync,
-                            contentDescription = "Sync pair now",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sync")
+                        Text("Sync Now")
                     }
                 }
             }
@@ -843,6 +754,7 @@ private fun SyncPairCard(
 
 @Composable
 fun AddSyncPairDialog(
+    fileEngine: WifiDirectAndFileEngine,
     onDismiss: () -> Unit,
     onConfirm: (
         name: String,
@@ -855,15 +767,20 @@ fun AddSyncPairDialog(
     ) -> Unit
 ) {
     val context = LocalContext.current
-    var pairName by remember { mutableStateOf("Shared Documents") }
-    var localUri by remember { mutableStateOf("internal://workspace/project_docs") }
+    val baseStorage = remember { fileEngine.getPrimaryExternalStoragePath() }
+    var pairName by remember { mutableStateOf("spice") }
+    var targetPath by remember { mutableStateOf("$baseStorage/spice") }
     var selectedTargetType by remember { mutableStateOf(SyncTargetType.HYBRID) }
     var selectedPolicy by remember { mutableStateOf(ConflictPolicy.KEEP_MOST_RECENT) }
     var selectedDirection by remember { mutableStateOf(SyncDirection.TWO_WAY) }
     var autoSync by remember { mutableStateOf(true) }
     var includeSubfolders by remember { mutableStateOf(true) }
+    var storageDirs by remember { mutableStateOf<List<File>>(emptyList()) }
 
-    // Android Storage Access Framework Folder Picker (Zero storage permissions required)
+    LaunchedEffect(baseStorage) {
+        storageDirs = fileEngine.listStorageDirectories(baseStorage)
+    }
+
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
@@ -873,29 +790,10 @@ fun AddSyncPairDialog(
                 context.contentResolver.takePersistableUriPermission(uri, flags)
             } catch (_: Exception) {
             }
-            localUri = uri.toString()
-            val guessedName = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
-            if (!guessedName.isNullOrBlank()) {
-                pairName = guessedName
-            }
-        }
-    }
-
-    // Android Storage Access Framework Single File Picker
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                context.contentResolver.takePersistableUriPermission(uri, flags)
-            } catch (_: Exception) {
-            }
-            localUri = uri.toString()
-            val guessedName = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
-            if (!guessedName.isNullOrBlank()) {
-                pairName = guessedName
-            }
+            val canonical = fileEngine.resolveToCanonicalStoragePath(uri.toString())
+            targetPath = canonical
+            val folderName = canonical.substringAfterLast('/').ifBlank { "SyncedFolder" }
+            pairName = folderName
         }
     }
 
@@ -903,100 +801,85 @@ fun AddSyncPairDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Configure New Sync Folder or File",
+                text = "Add Folder to Keep in Sync",
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
                     value = pairName,
-                    onValueChange = { pairName = it },
-                    label = { Text("Sync Pair Name") },
+                    onValueChange = { newName ->
+                        pairName = newName
+                        if (targetPath.startsWith(baseStorage)) {
+                            targetPath = "$baseStorage/${newName.trim().trimStart('/')}"
+                        }
+                    },
+                    label = { Text("Folder Name (e.g. spice)") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("input_sync_pair_name")
                 )
 
-                Text(
-                    text = "Select Source Folder or File:",
-                    style = MaterialTheme.typography.labelLarge
+                OutlinedTextField(
+                    value = targetPath,
+                    onValueChange = {
+                        targetPath = it
+                        val lastSeg = it.trimEnd('/').substringAfterLast('/')
+                        if (lastSeg.isNotBlank()) pairName = lastSeg
+                    },
+                    label = { Text("Exact Shared Storage Path (Used on All Devices)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { folderPickerLauncher.launch(null) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("pick_saf_folder_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderOpen,
-                            contentDescription = "Pick Device Folder",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Pick Folder")
-                    }
-
-                    OutlinedButton(
-                        onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("pick_saf_file_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FileOpen,
-                            contentDescription = "Pick Device File",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Pick File")
-                    }
-                }
-
-                // Quick Workspace Presets
-                Row(
+                OutlinedButton(
+                    onClick = { folderPickerLauncher.launch(null) },
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .testTag("pick_saf_folder_button")
                 ) {
-                    FilterChip(
-                        selected = localUri == "internal://workspace/project_docs",
-                        onClick = {
-                            localUri = "internal://workspace/project_docs"
-                            pairName = "Project Docs Vault"
-                        },
-                        label = { Text("Workspace: Project Docs") }
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = "Browse Device Folder",
+                        modifier = Modifier.size(18.dp)
                     )
-                    FilterChip(
-                        selected = localUri == "internal://workspace/field_captures",
-                        onClick = {
-                            localUri = "internal://workspace/field_captures"
-                            pairName = "Field Telemetry Folder"
-                        },
-                        label = { Text("Workspace: Field Captures") }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Browse Folder via System Picker")
+                }
+
+                if (storageDirs.isNotEmpty()) {
+                    Text(
+                        text = "Or tap an existing folder in $baseStorage:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        storageDirs.take(20).forEach { dir ->
+                            FilterChip(
+                                selected = targetPath == dir.absolutePath,
+                                onClick = {
+                                    targetPath = dir.absolutePath
+                                    pairName = dir.name
+                                },
+                                label = { Text(dir.name) }
+                            )
+                        }
+                    }
                 }
 
                 Text(
-                    text = "Path/URI: $localUri",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                Text(
-                    text = "Conflict Resolution Policy:",
+                    text = "Conflict Rule:",
                     style = MaterialTheme.typography.labelLarge
                 )
 
@@ -1021,34 +904,16 @@ fun AddSyncPairDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-
-                Text(
-                    text = "Transfer Transport Mode:",
-                    style = MaterialTheme.typography.labelLarge
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SyncTargetType.entries.forEach { target ->
-                        FilterChip(
-                            selected = selectedTargetType == target,
-                            onClick = { selectedTargetType = target },
-                            label = { Text(target.label) }
-                        )
-                    }
-                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
+                    val cleanPath = fileEngine.resolveToCanonicalStoragePath(targetPath)
+                    val cleanName = pairName.ifBlank { cleanPath.substringAfterLast('/').ifBlank { "SyncFolder" } }
                     onConfirm(
-                        pairName.ifBlank { "Synced Folder" },
-                        localUri,
+                        cleanName,
+                        cleanPath,
                         selectedTargetType,
                         selectedPolicy,
                         selectedDirection,
@@ -1056,9 +921,10 @@ fun AddSyncPairDialog(
                         includeSubfolders
                     )
                 },
+                shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.testTag("confirm_create_pair_button")
             ) {
-                Text("Create & Sync")
+                Text("Add & Sync Folder")
             }
         },
         dismissButton = {
@@ -1070,7 +936,7 @@ fun AddSyncPairDialog(
 }
 
 // ============================================================================
-// TAB 2: FILE EXPLORER & "KEEP MOST RECENT FILE" CONFLICT TEST LAB
+// TAB 2: FILES & SUBFOLDERS IN SYNCED PATH
 // ============================================================================
 
 @Composable
@@ -1078,6 +944,7 @@ fun FileExplorerAndConflictLabTab(
     syncPairsState: UiState<List<SyncPair>>,
     cloudFilesState: UiState<List<CloudSyncFile>>,
     localWatchedFiles: List<LocalWatchedFileEntity>,
+    fileEngine: WifiDirectAndFileEngine,
     selectedPairId: String?,
     onSelectPairId: (String?) -> Unit,
     onSaveOrSimulateFileRevision: (
@@ -1091,6 +958,9 @@ fun FileExplorerAndConflictLabTab(
 ) {
     val pairs = (syncPairsState as? UiState.Success)?.data.orEmpty()
     val activePair = pairs.firstOrNull { it.id == selectedPairId } ?: pairs.firstOrNull()
+    val canonicalPairPath = remember(activePair?.localUri) {
+        activePair?.let { fileEngine.resolveToCanonicalStoragePath(it.localUri) } ?: ""
+    }
     val cloudFiles = (cloudFilesState as? UiState.Success)?.data.orEmpty()
         .filter { activePair == null || it.pairId == activePair.id }
 
@@ -1101,12 +971,12 @@ fun FileExplorerAndConflictLabTab(
         modifier = Modifier
             .fillMaxSize()
             .testTag("file_explorer_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 ),
@@ -1114,23 +984,18 @@ fun FileExplorerAndConflictLabTab(
                     .fillMaxWidth()
                     .border(
                         1.dp,
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        RoundedCornerShape(20.dp)
+                        MaterialTheme.colorScheme.outline,
+                        RoundedCornerShape(12.dp)
                     )
             ) {
                 Column(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Synced File Explorer & Keep-Most-Recent Lab",
-                        style = MaterialTheme.typography.titleLarge,
+                        text = "Synced Files & Subfolders",
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Inspect real-time file checksums, modification timestamps, and content across your synced folders. Tap any file to edit its content or simulate an older/newer edit from another device to verify Keep-Most-Recent conflict resolution.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     if (pairs.isNotEmpty()) {
@@ -1150,13 +1015,33 @@ fun FileExplorerAndConflictLabTab(
                         }
 
                         if (activePair != null) {
+                            Text(
+                                text = "Local Path on Both Devices: $canonicalPairPath",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Button(
+                                    onClick = { onSyncPairNow(activePair) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Sync,
+                                        contentDescription = "Sync & Download",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Sync & Download Now")
+                                }
+
+                                OutlinedButton(
                                     onClick = { showCreateFileModal = true },
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(8.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("new_synced_file_button")
@@ -1167,21 +1052,7 @@ fun FileExplorerAndConflictLabTab(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Create / Edit File")
-                                }
-
-                                OutlinedButton(
-                                    onClick = { onSyncPairNow(activePair) },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Sync,
-                                        contentDescription = "Verify Hashes",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Re-Verify Folder")
+                                    Text("New / Edit File")
                                 }
                             }
                         }
@@ -1193,7 +1064,7 @@ fun FileExplorerAndConflictLabTab(
         if (activePair == null) {
             item {
                 Text(
-                    text = "Create or load a Sync Pair in the 'Sync Pairs' tab first to inspect and edit synchronized files.",
+                    text = "Add a folder in the 'Folders' tab first to view its synced subfolders and files.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp)
@@ -1202,7 +1073,7 @@ fun FileExplorerAndConflictLabTab(
         } else if (cloudFiles.isEmpty()) {
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1212,11 +1083,14 @@ fun FileExplorerAndConflictLabTab(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "No files indexed yet for '${activePair.name}'",
-                            style = MaterialTheme.typography.titleMedium
+                            text = "No files indexed yet in '$canonicalPairPath'",
+                            style = MaterialTheme.typography.titleSmall
                         )
-                        Button(onClick = { onSyncPairNow(activePair) }) {
-                            Text("Scan & Index Files Now")
+                        Button(
+                            onClick = { onSyncPairNow(activePair) },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Scan & Sync Folder Now")
                         }
                     }
                 }
@@ -1226,10 +1100,23 @@ fun FileExplorerAndConflictLabTab(
                 val localMatch = localWatchedFiles.firstOrNull {
                     it.pairId == file.pairId && it.relativePath == file.relativePath
                 }
+                val physicalFile = File(canonicalPairPath, file.relativePath)
+                val existsOnThisDevice = physicalFile.exists()
+                val readablePreview = remember(file.contentPreview, file.mimeType) {
+                    fileEngine.formatReadablePreview(file.fileName, file.mimeType, file.contentPreview)
+                }
+
                 SyncedFileItemCard(
                     file = file,
+                    canonicalFullPath = physicalFile.absolutePath,
+                    existsOnThisDevice = existsOnThisDevice,
+                    readablePreview = readablePreview,
                     localMatch = localMatch,
-                    onEditOrTestConflict = { editingFile = file }
+                    onEditOrTestConflict = {
+                        if (file.mimeType != WifiDirectAndFileEngine.FOLDER_MIME_TYPE) {
+                            editingFile = file
+                        }
+                    }
                 )
             }
         }
@@ -1237,11 +1124,15 @@ fun FileExplorerAndConflictLabTab(
 
     if (editingFile != null && activePair != null) {
         val target = editingFile!!
+        val decodedText = remember(target.contentPreview) {
+            val bytes = fileEngine.decodeRawBytesFromEnvelope(target.contentPreview)
+            String(bytes, Charsets.UTF_8)
+        }
         FileRevisionAndConflictDialog(
             pair = activePair,
             initialFileName = target.fileName,
             initialRelativePath = target.relativePath,
-            initialContent = target.contentPreview,
+            initialContent = decodedText,
             currentTimestampMs = target.lastModifiedEpochMs,
             currentWinnerDevice = target.sourceDeviceName,
             onDismiss = { editingFile = null },
@@ -1255,9 +1146,9 @@ fun FileExplorerAndConflictLabTab(
     if (showCreateFileModal && activePair != null) {
         FileRevisionAndConflictDialog(
             pair = activePair,
-            initialFileName = "notes_${System.currentTimeMillis() % 1000}.md",
-            initialRelativePath = "notes_${System.currentTimeMillis() % 1000}.md",
-            initialContent = "# Synced Note\nEdited at ${SyncViewModel.formatEpochMs(System.currentTimeMillis())}",
+            initialFileName = "save_slot_1.txt",
+            initialRelativePath = "save_slot_1.txt",
+            initialContent = "Save data updated at ${SyncViewModel.formatEpochMs(System.currentTimeMillis())}",
             currentTimestampMs = System.currentTimeMillis(),
             currentWinnerDevice = "New File",
             onDismiss = { showCreateFileModal = false },
@@ -1272,12 +1163,15 @@ fun FileExplorerAndConflictLabTab(
 @Composable
 private fun SyncedFileItemCard(
     file: CloudSyncFile,
+    canonicalFullPath: String,
+    existsOnThisDevice: Boolean,
+    readablePreview: String,
     localMatch: LocalWatchedFileEntity?,
     onEditOrTestConflict: () -> Unit
 ) {
-    val inSync = localMatch == null || localMatch.sha256Hash == file.sha256Hash
+    val isDir = file.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE
     Card(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
         ),
@@ -1285,15 +1179,15 @@ private fun SyncedFileItemCard(
             .fillMaxWidth()
             .border(
                 1.dp,
-                if (inSync) MaterialTheme.colorScheme.outline.copy(alpha = 0.4f) else AmberConflict,
-                RoundedCornerShape(18.dp)
+                MaterialTheme.colorScheme.outline,
+                RoundedCornerShape(10.dp)
             )
-            .clickable { onEditOrTestConflict() }
+            .clickable(enabled = !isDir) { onEditOrTestConflict() }
             .testTag("synced_file_card_${file.fileName}")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1306,9 +1200,9 @@ private fun SyncedFileItemCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Description,
+                        imageVector = if (isDir) Icons.Default.Folder else Icons.Default.Description,
                         contentDescription = file.fileName,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = if (isDir) AmberConflict else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(22.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -1318,48 +1212,60 @@ private fun SyncedFileItemCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${SyncViewModel.formatBytes(file.sizeBytes)} • Rev v${file.version} • Most Recent Winner: ${file.sourceDeviceName}",
+                            text = if (isDir) {
+                                "Subfolder • Source: ${file.sourceDeviceName}"
+                            } else {
+                                "${SyncViewModel.formatBytes(file.sizeBytes)} • Rev v${file.version} • Newest from: ${file.sourceDeviceName}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                IconButton(onClick = onEditOrTestConflict) {
-                    Icon(
-                        imageVector = Icons.Default.EditNote,
-                        contentDescription = "Edit or test conflict",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+                if (!isDir) {
+                    IconButton(onClick = onEditOrTestConflict) {
+                        Icon(
+                            imageVector = Icons.Default.EditNote,
+                            contentDescription = "Edit or test conflict",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 
-            // Monospace Timestamp + SHA-256 Digest Strip
             Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(10.dp)) {
+                Column(modifier = Modifier.padding(8.dp)) {
                     Text(
-                        text = "MODIFIED: ${SyncViewModel.formatEpochMs(file.lastModifiedEpochMs)} (${file.lastModifiedEpochMs} ms)",
+                        text = "LOCAL PATH : $canonicalFullPath (${if (existsOnThisDevice) "ON DISK" else "PENDING SYNC"})",
                         style = MaterialTheme.typography.labelMedium,
-                        color = EmeraldSync
+                        color = if (existsOnThisDevice) EmeraldSync else AmberConflict
                     )
                     Text(
-                        text = "SHA-256 : ${file.sha256Hash.take(32)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "MODIFIED   : ${SyncViewModel.formatEpochMs(file.lastModifiedEpochMs)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (!isDir) {
+                        Text(
+                            text = "SHA-256    : ${file.sha256Hash.take(28)}…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
-            if (file.contentPreview.isNotBlank()) {
+            if (readablePreview.isNotBlank()) {
                 Text(
-                    text = file.contentPreview.take(180),
+                    text = readablePreview.take(180),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1396,7 +1302,7 @@ private fun FileRevisionAndConflictDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Sync Pair: ${pair.name} (${ConflictPolicy.fromRaw(pair.conflictPolicy).label})",
+                    text = "Folder: ${pair.name} (${ConflictPolicy.fromRaw(pair.conflictPolicy).label})",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -1426,14 +1332,14 @@ private fun FileRevisionAndConflictDialog(
                 )
 
                 Text(
-                    text = "Timestamp & Device Origin Mode:",
+                    text = "Timestamp & Device Origin:",
                     style = MaterialTheme.typography.labelLarge
                 )
 
                 FilterChip(
                     selected = originMode == "LOCAL_NOW",
                     onClick = { originMode = "LOCAL_NOW" },
-                    label = { Text("Edit Locally on This Device (Timestamp = Now)") },
+                    label = { Text("Save on This Device (Timestamp = Now)") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 FilterChip(
@@ -1453,7 +1359,7 @@ private fun FileRevisionAndConflictDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val cleanName = fileName.trim().ifBlank { "note.txt" }
+                    val cleanName = fileName.trim().ifBlank { "save.dat" }
                     val rel = if (initialRelativePath.contains("/")) {
                         initialRelativePath.substringBeforeLast("/") + "/" + cleanName
                     } else {
@@ -1461,9 +1367,10 @@ private fun FileRevisionAndConflictDialog(
                     }
                     onSubmit(rel, cleanName, content, originMode)
                 },
+                shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.testTag("apply_file_revision_button")
             ) {
-                Text("Save & Run Keep-Most-Recent")
+                Text("Save & Sync")
             }
         },
         dismissButton = {

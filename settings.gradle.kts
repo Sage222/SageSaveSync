@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "SyncPulse"
+rootProject.name = "SageSaveSync"
 
 include(":app")

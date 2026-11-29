@@ -1,6 +1,6 @@
 {
-  "name": "SyncPulse",
-  "description": "Multi-device file and folder synchronization app with keep-most-recent conflict resolution, Wi-Fi Direct peer-to-peer transfer, cloud integration, and detailed audit logging.",
+  "name": "SageSaveSync",
+  "description": "Multi-device app data and game save synchronization tool using Google Drive, Wi-Fi Direct, and full path mirroring with Keep-Most-Recent conflict resolution.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

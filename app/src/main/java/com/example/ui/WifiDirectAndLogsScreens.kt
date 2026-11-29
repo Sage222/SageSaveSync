@@ -291,7 +291,7 @@ fun WifiDirectAndPeersTab(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Enter the Wi-Fi Direct Group Owner IP (192.168.49.1) or local LAN IP of another device running SyncPulse with 'Host P2P Socket' active. The receiver automatically applies Keep-Most-Recent conflict resolution.",
+                        text = "Enter the Wi-Fi Direct Group Owner IP (192.168.49.1) or local LAN IP of another device running SageSaveSync with 'Host P2P Socket' active. The receiver automatically applies Keep-Most-Recent conflict resolution.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -638,7 +638,7 @@ fun FullAuditLogsTab(
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             IconButton(
                                 onClick = {
-                                    exportFileLauncher.launch("syncpulse_audit_log_${System.currentTimeMillis() / 1000}.txt")
+                                    exportFileLauncher.launch("sagesavesync_audit_log_${System.currentTimeMillis() / 1000}.txt")
                                 },
                                 modifier = Modifier.testTag("export_audit_logs_button")
                             ) {
@@ -654,10 +654,10 @@ fun FullAuditLogsTab(
                                     val report = onBuildExportReport()
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, "SyncPulse Audit Log Export")
+                                        putExtra(Intent.EXTRA_SUBJECT, "SageSaveSync Audit Log Export")
                                         putExtra(Intent.EXTRA_TEXT, report)
                                     }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share SyncPulse Logs"))
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share SageSaveSync Logs"))
                                 },
                                 modifier = Modifier.testTag("share_audit_logs_button")
                             ) {

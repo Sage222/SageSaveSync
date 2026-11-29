@@ -1,11 +1,14 @@
 package com.example.ui
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CloudSyncFile
 import com.example.data.CloudSyncLog
 import com.example.data.ConflictPolicy
+import com.example.data.GoogleDriveClient
+import com.example.data.GoogleDriveStatus
 import com.example.data.LocalSyncDao
 import com.example.data.LocalSyncLogEntity
 import com.example.data.LocalWatchedFileEntity
@@ -27,9 +30,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,7 +54,8 @@ data class ActiveTransferProgress(
 class SyncViewModel(
     private val cloudRepository: SyncCloudRepository,
     private val localDao: LocalSyncDao,
-    private val fileEngine: WifiDirectAndFileEngine,
+    val fileEngine: WifiDirectAndFileEngine,
+    private val googleDriveClient: GoogleDriveClient,
     private val currentUserId: String
 ) : ViewModel() {
 
@@ -55,6 +63,10 @@ class SyncViewModel(
     val currentDeviceName: String = fileEngine.currentDeviceName
 
     val wifiState: StateFlow<WifiDirectState> = fileEngine.wifiState
+    val driveStatus: StateFlow<GoogleDriveStatus> = googleDriveClient.driveStatus
+
+    private val _hasAllFilesAccess = MutableStateFlow(fileEngine.hasAllFilesAccessPermission())
+    val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
 
     private val _transferProgress = MutableStateFlow(ActiveTransferProgress())
     val transferProgress: StateFlow<ActiveTransferProgress> = _transferProgress.asStateFlow()
@@ -70,6 +82,9 @@ class SyncViewModel(
 
     private val _logSearchQuery = MutableStateFlow("")
     val logSearchQuery: StateFlow<String> = _logSearchQuery.asStateFlow()
+
+    private val syncMutex = Mutex()
+    private val lastMaterializedHashPerFile = mutableMapOf<String, String>()
 
     // Two-tier Flow error handling for Firestore streams
     val syncPairsState: StateFlow<UiState<List<SyncPair>>> =
@@ -174,12 +189,37 @@ class SyncViewModel(
 
     init {
         fileEngine.initializeWifiDirect()
-        bootstrapDeviceAndWorkspace()
+        bootstrapDeviceAndGoogleDrive()
+        observeIncomingCloudChangesAndAutoMaterialize()
     }
 
-    private fun bootstrapDeviceAndWorkspace() {
+    fun refreshPermissionState() {
+        val granted = fileEngine.hasAllFilesAccessPermission()
+        val wasGranted = _hasAllFilesAccess.value
+        _hasAllFilesAccess.value = granted
+        if (granted && !wasGranted) {
+            _bannerNotice.value = "All Files Access granted! Syncing folders to exact device paths..."
+            syncAllPairsNow()
+        }
+    }
+
+    fun authorizeGoogleDrive(activityContext: Context) {
         viewModelScope.launch {
-            // Register this device in the user's multi-device fleet
+            val res = googleDriveClient.authorizeGoogleDrive(activityContext)
+            res.onSuccess {
+                _bannerNotice.value = "Connected to Google Drive (/SageSaveSync)"
+                syncAllPairsNow()
+            }
+        }
+    }
+
+    fun onGoogleDriveConsentResult(activityContext: Context) {
+        googleDriveClient.onConsentGrantedRefresh()
+        authorizeGoogleDrive(activityContext)
+    }
+
+    private fun bootstrapDeviceAndGoogleDrive() {
+        viewModelScope.launch {
             cloudRepository.registerOrHeartbeatDevice(
                 deviceId = currentDeviceId,
                 deviceName = currentDeviceName,
@@ -189,24 +229,47 @@ class SyncViewModel(
                 online = true,
                 syncedFilesCount = 0L
             )
+            // Attempt silent Google Drive authorization on startup
+            googleDriveClient.authorizeGoogleDrive()
+        }
+    }
 
-            // Seed real local files in internal workspace folders so the user has ready-to-sync
-            // files on first install and can also add any SAF folder/file on their device.
-            fileEngine.ensureDefaultWorkspaceSeeded(
-                folderKey = "project_docs",
-                defaultFiles = mapOf(
-                    "architecture_notes.md" to "# Multi-Device Sync Architecture\n- Policy: Keep Most Recent File (millisecond timestamp + SHA-256 verification)\n- Transports: Cloud Sync + Wi-Fi Direct P2P TCP Socket\n- Device: $currentDeviceName",
-                    "release_checklist.txt" to "1. Verify APK installs cleanly on phone & tablet\n2. Confirm Keep-Most-Recent conflict policy retains newest file\n3. Inspect full audit log stream",
-                    "device_config.json" to "{\n  \"conflictResolution\": \"KEEP_MOST_RECENT\",\n  \"autoSync\": true,\n  \"p2pPort\": 8988\n}"
-                )
-            )
-            fileEngine.ensureDefaultWorkspaceSeeded(
-                folderKey = "field_captures",
-                defaultFiles = mapOf(
-                    "sensor_telemetry_2026.csv" to "timestamp_ms,device,metric,value\n1764392000000,$currentDeviceName,throughput_mbps,84.6\n1764392060000,$currentDeviceName,latency_ms,4.2",
-                    "field_summary.md" to "# Field Sync Log\nCaptured on $currentDeviceName.\nReady for peer-to-peer Wi-Fi Direct or Cloud replication."
-                )
-            )
+    /**
+     * Real-time watcher on Device 2 (and all signed-in devices):
+     * Whenever a SyncPair or CloudSyncFile arrives from another device, automatically creates
+     * the canonical folder (e.g., /storage/emulated/0/spice) and downloads/materializes
+     * every missing or updated subfolder and file to local storage!
+     */
+    private fun observeIncomingCloudChangesAndAutoMaterialize() {
+        viewModelScope.launch {
+            combine(syncPairsState, cloudFilesState) { pairsUi, filesUi ->
+                val pairs = (pairsUi as? UiState.Success)?.data.orEmpty()
+                val files = (filesUi as? UiState.Success)?.data.orEmpty()
+                pairs to files
+            }.collect { (pairs, cloudFiles) ->
+                if (pairs.isEmpty()) return@collect
+
+                for (pair in pairs) {
+                    val canonicalRoot = File(fileEngine.resolveToCanonicalStoragePath(pair.localUri))
+                    if (!canonicalRoot.exists()) {
+                        try {
+                            canonicalRoot.mkdirs()
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    val pairRemoteFiles = cloudFiles.filter { it.pairId == pair.id }
+                    val needsAutoDownload = pairRemoteFiles.any { remote ->
+                        val cacheKey = "${pair.id}:${remote.relativePath}"
+                        val targetLocalFile = File(canonicalRoot, remote.relativePath)
+                        !targetLocalFile.exists() || lastMaterializedHashPerFile[cacheKey] != remote.sha256Hash
+                    }
+
+                    if (needsAutoDownload && (pair.autoSync || !canonicalRoot.exists())) {
+                        executeSyncForPair(pair)
+                    }
+                }
+            }
         }
     }
 
@@ -228,7 +291,7 @@ class SyncViewModel(
 
     fun createNewSyncPair(
         name: String,
-        localUri: String,
+        localUriOrPath: String,
         targetType: SyncTargetType,
         conflictPolicy: ConflictPolicy,
         syncDirection: SyncDirection,
@@ -236,24 +299,25 @@ class SyncViewModel(
         includeSubfolders: Boolean
     ) {
         viewModelScope.launch {
-            val pairId = "pair_${name.lowercase().replace(Regex("[^a-z0-9]"), "_").take(24)}_${System.currentTimeMillis() % 100000}"
-            // If it's a workspace URI, ensure directory exists
-            if (localUri.startsWith("internal://workspace/")) {
-                val folderKey = localUri.removePrefix("internal://workspace/")
-                fileEngine.ensureDefaultWorkspaceSeeded(
-                    folderKey = folderKey,
-                    defaultFiles = mapOf(
-                        "readme_${folderKey}.md" to "# $name\nManaged by SyncPulse on $currentDeviceName.\nConflict Policy: ${conflictPolicy.label}"
-                    )
-                )
+            // Always convert to canonical filesystem path (e.g. /storage/emulated/0/spice)
+            // so both Device 1 and Device 2 sync the exact same directory path!
+            val canonicalPath = fileEngine.resolveToCanonicalStoragePath(localUriOrPath)
+            val targetDir = File(canonicalPath)
+            if (!targetDir.exists()) {
+                try {
+                    targetDir.mkdirs()
+                } catch (_: Exception) {
+                }
             }
-            val scanned = fileEngine.scanSyncTarget(localUri, includeSubfolders)
+
+            val pairId = "pair_${name.lowercase().replace(Regex("[^a-z0-9]"), "_").take(24)}_${System.currentTimeMillis() % 100000}"
+            val scanned = fileEngine.scanSyncTarget(canonicalPath, includeSubfolders)
             val totalBytes = scanned.sumOf { it.sizeBytes }
 
             val res = cloudRepository.createSyncPair(
                 pairId = pairId,
                 name = name,
-                localUri = localUri,
+                localUri = canonicalPath,
                 targetType = targetType.name,
                 conflictPolicy = conflictPolicy.name,
                 syncDirection = syncDirection.name,
@@ -271,17 +335,17 @@ class SyncViewModel(
                     pairName = name,
                     level = "INFO",
                     transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
-                    action = "PAIR_CREATED",
-                    fileName = localUri.substringAfterLast('/'),
-                    details = "Created sync pair '$name' (${scanned.size} files, ${formatBytes(totalBytes)}) with policy ${conflictPolicy.label} and direction ${syncDirection.label}.",
+                    action = "FOLDER_PAIR_ADDED",
+                    fileName = canonicalPath,
+                    details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) using Google Drive & ${conflictPolicy.label}.",
                     bytesTransferred = 0L
                 )
-                _bannerNotice.value = "Created sync pair '$name' • Running initial sync..."
+                _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with Google Drive..."
                 val createdPair = SyncPair(
                     id = createdId,
                     userId = currentUserId,
                     name = name,
-                    localUri = localUri,
+                    localUri = canonicalPath,
                     targetType = targetType.name,
                     conflictPolicy = conflictPolicy.name,
                     syncDirection = syncDirection.name,
@@ -294,42 +358,14 @@ class SyncViewModel(
                 )
                 executeSyncForPair(createdPair)
             }.onFailure { err ->
-                _bannerNotice.value = "Could not create sync pair: ${err.localizedMessage}"
+                _bannerNotice.value = "Could not create sync folder: ${err.localizedMessage}"
             }
-        }
-    }
-
-    fun createQuickSamplePairsIfEmpty() {
-        viewModelScope.launch {
-            val currentPairs = (syncPairsState.value as? UiState.Success)?.data.orEmpty()
-            if (currentPairs.isNotEmpty()) {
-                _bannerNotice.value = "Sync pairs are already configured."
-                return@launch
-            }
-            createNewSyncPair(
-                name = "Project Docs Vault",
-                localUri = "internal://workspace/project_docs",
-                targetType = SyncTargetType.HYBRID,
-                conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT,
-                syncDirection = SyncDirection.TWO_WAY,
-                autoSync = true,
-                includeSubfolders = true
-            )
-            delay(300)
-            createNewSyncPair(
-                name = "Field Telemetry Folder",
-                localUri = "internal://workspace/field_captures",
-                targetType = SyncTargetType.HYBRID,
-                conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT,
-                syncDirection = SyncDirection.TWO_WAY,
-                autoSync = true,
-                includeSubfolders = true
-            )
         }
     }
 
     fun updatePairConflictPolicy(pair: SyncPair, newPolicy: ConflictPolicy) {
         viewModelScope.launch {
+            val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
             cloudRepository.updateSyncPairStats(
                 pairId = pair.id,
                 conflictPolicy = newPolicy.name,
@@ -347,11 +383,11 @@ class SyncViewModel(
                 level = "INFO",
                 transport = "LOCAL_ENGINE",
                 action = "POLICY_UPDATED",
-                fileName = "*",
+                fileName = canonicalPath,
                 details = "Updated conflict resolution policy for '${pair.name}' to ${newPolicy.label}.",
                 bytesTransferred = 0L
             )
-            _bannerNotice.value = "${pair.name}: Policy set to ${newPolicy.label}"
+            _bannerNotice.value = "${pair.name}: Conflict rule set to ${newPolicy.label}"
         }
     }
 
@@ -391,19 +427,19 @@ class SyncViewModel(
                 pairName = pair.name,
                 level = "WARN",
                 transport = "LOCAL_ENGINE",
-                action = "PAIR_REMOVED",
+                action = "FOLDER_PAIR_REMOVED",
                 fileName = "*",
                 details = "Removed sync pair '${pair.name}' from active synchronization.",
                 bytesTransferred = 0L
             )
-            _bannerNotice.value = "Removed sync pair '${pair.name}'"
+            _bannerNotice.value = "Removed '${pair.name}'"
         }
     }
 
     fun syncAllPairsNow() {
         val pairs = (syncPairsState.value as? UiState.Success)?.data.orEmpty()
         if (pairs.isEmpty()) {
-            _bannerNotice.value = "No sync pairs configured yet. Add a folder or file pair first."
+            _bannerNotice.value = "No sync folders configured yet. Tap 'Add Folder' to pick a folder."
             return
         }
         viewModelScope.launch {
@@ -420,32 +456,44 @@ class SyncViewModel(
     }
 
     /**
-     * Core Multi-Device Synchronization & "Keep Most Recent File" Conflict Resolution Engine.
-     * Compares local files (SAF or workspace) against remote Cloud/P2P files by relativePath,
-     * SHA-256 hash, and lastModifiedEpochMs.
+     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine with Google Drive Backend
+     * and Exact Canonical Path Materialization (/storage/emulated/0/...).
      */
-    private suspend fun executeSyncForPair(pair: SyncPair) {
+    private suspend fun executeSyncForPair(pair: SyncPair) = syncMutex.withLock {
+        val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
         val policy = ConflictPolicy.fromRaw(pair.conflictPolicy)
         val direction = SyncDirection.fromRaw(pair.syncDirection)
         val transportLabel = if (pair.targetType == SyncTargetType.WIFI_DIRECT.name) "WIFI_DIRECT" else "CLOUD"
 
+        // Ensure canonical directory exists on this device right away (e.g. /storage/emulated/0/spice)
+        val rootDir = File(canonicalPath)
+        if (!rootDir.exists()) {
+            try {
+                rootDir.mkdirs()
+            } catch (_: Exception) {
+            }
+        }
+
         _transferProgress.value = ActiveTransferProgress(
             isSyncing = true,
             currentPairName = pair.name,
-            currentFileName = "Scanning local & remote file trees...",
+            currentFileName = "Scanning $canonicalPath & Google Drive...",
             processedFiles = 0,
             totalFiles = 1,
-            statusMessage = "Scanning '${pair.name}' (${policy.badgeText})..."
+            statusMessage = "Syncing '${pair.name}' ($canonicalPath)..."
         )
 
-        val localScanned = fileEngine.scanSyncTarget(pair.localUri, pair.includeSubfolders)
+        val localScanned = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
         val existingCloudFiles = (cloudFilesState.value as? UiState.Success)?.data
             .orEmpty()
             .filter { it.pairId == pair.id }
 
         val localMap = localScanned.associateBy { it.relativePath }
         val remoteMap = existingCloudFiles.associateBy { it.relativePath }
-        val allPaths = (localMap.keys + remoteMap.keys).sorted()
+        // Sort so parent directories are processed before files inside them
+        val allPaths = (localMap.keys + remoteMap.keys).sortedWith(
+            compareBy<String> { it.count { ch -> ch == '/' } }.thenBy { it }
+        )
 
         var processed = 0
         var uploadedCount = 0
@@ -469,9 +517,10 @@ class SyncViewModel(
             )
 
             when {
-                // Case 1: Present locally, not yet in remote index -> Upload
+                // Case 1: Present locally on this device, not yet in remote index -> Upload to Google Drive + Cloud Index
                 localFile != null && remoteFile == null -> {
                     if (direction != SyncDirection.DOWNLOAD_ONLY) {
+                        val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
                         cloudRepository.upsertCloudFile(
                             existingFileId = null,
                             pairId = pair.id,
@@ -483,9 +532,10 @@ class SyncViewModel(
                             sha256Hash = localFile.sha256Hash,
                             sourceDeviceId = currentDeviceId,
                             sourceDeviceName = currentDeviceName,
-                            contentPreview = localFile.contentPreview,
+                            contentPreview = payloadEnvelope,
                             version = 1L
                         )
+                        lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
                         uploadedCount++
                         bytesMoved += localFile.sizeBytes
                         cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
@@ -494,54 +544,67 @@ class SyncViewModel(
                             pairName = pair.name,
                             level = "SUCCESS",
                             transport = transportLabel,
-                            action = "FILE_UPLOADED",
-                            fileName = localFile.fileName,
-                            details = "Uploaded new file '${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}, SHA-256: ${localFile.sha256Hash.take(12)}…, modified ${formatEpochMs(localFile.lastModifiedEpochMs)}) from $currentDeviceName.",
+                            action = if (localFile.isDirectory) "FOLDER_CREATED_IN_DRIVE" else "UPLOADED_TO_DRIVE",
+                            fileName = localFile.relativePath,
+                            details = if (localFile.isDirectory) {
+                                "Synced subfolder '$canonicalPath/${localFile.relativePath}' to Google Drive (/SageSaveSync/${pair.name}/${localFile.relativePath})."
+                            } else {
+                                "Uploaded '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}, SHA-256: ${localFile.sha256Hash.take(12)}…, modified ${formatEpochMs(localFile.lastModifiedEpochMs)}) to Google Drive."
+                            },
                             bytesTransferred = localFile.sizeBytes
                         )
                     }
                 }
 
-                // Case 2: Present remotely, missing locally -> Download to local storage
+                // Case 2: Present remotely in Google Drive/Cloud, missing locally on THIS device -> Download & create at exact same path!
                 localFile == null && remoteFile != null -> {
                     if (direction != SyncDirection.UPLOAD_ONLY) {
-                        val written = fileEngine.writeLocalFileContent(
-                            pairLocalUri = pair.localUri,
+                        val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                        val written = fileEngine.writeLocalFileOrDirectory(
+                            pairLocalUriOrPath = canonicalPath,
                             relativePath = remoteFile.relativePath,
                             fileName = remoteFile.fileName,
-                            content = remoteFile.contentPreview,
+                            mimeType = remoteFile.mimeType,
+                            rawBytes = rawBytes,
                             targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                         )
                         if (written != null) {
+                            lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
                             downloadedCount++
                             bytesMoved += remoteFile.sizeBytes
                             cacheWatchedFileLocally(pair.id, written, remoteFile.sourceDeviceName)
+                            val isDir = remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE
                             recordAuditLog(
                                 pairId = pair.id,
                                 pairName = pair.name,
                                 level = "SUCCESS",
                                 transport = transportLabel,
-                                action = "FILE_DOWNLOADED",
-                                fileName = remoteFile.fileName,
-                                details = "Downloaded '${remoteFile.relativePath}' (${formatBytes(remoteFile.sizeBytes)}, SHA-256: ${remoteFile.sha256Hash.take(12)}…) authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)}.",
-                                bytesTransferred = remoteFile.sizeBytes
+                                action = if (isDir) "SUBFOLDER_CREATED_LOCALLY" else "DOWNLOADED_FROM_DRIVE",
+                                fileName = remoteFile.relativePath,
+                                details = if (isDir) {
+                                    "Created subfolder '${written.localUriOrPath}' on $currentDeviceName to mirror ${remoteFile.sourceDeviceName}."
+                                } else {
+                                    "Downloaded '${written.localUriOrPath}' (${formatBytes(rawBytes.size.toLong())}, SHA-256: ${remoteFile.sha256Hash.take(12)}…) from Google Drive (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
+                                },
+                                bytesTransferred = rawBytes.size.toLong()
                             )
                         }
                     }
                 }
 
-                // Case 3: Present on both local and remote -> Compare SHA-256 and Apply Conflict Policy!
+                // Case 3: Exists both locally and remotely -> Compare SHA-256 & Apply Keep-Most-Recent!
                 localFile != null && remoteFile != null -> {
-                    if (localFile.sha256Hash == remoteFile.sha256Hash) {
+                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
+                    if (localFile.isDirectory || localFile.sha256Hash == remoteFile.sha256Hash) {
                         unchangedCount++
                         cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
                     } else {
-                        // Content differs! Resolve conflict according to policy
                         when (policy) {
                             ConflictPolicy.KEEP_MOST_RECENT -> {
                                 if (localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs) {
-                                    // Local file is more recent -> Local wins, push to remote
+                                    // Local file is more recent -> Local wins, push to Google Drive
                                     val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
+                                    val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
                                     cloudRepository.upsertCloudFile(
                                         existingFileId = remoteFile.id,
                                         pairId = pair.id,
@@ -553,9 +616,10 @@ class SyncViewModel(
                                         sha256Hash = localFile.sha256Hash,
                                         sourceDeviceId = currentDeviceId,
                                         sourceDeviceName = currentDeviceName,
-                                        contentPreview = localFile.contentPreview,
+                                        contentPreview = payloadEnvelope,
                                         version = remoteFile.version + 1L
                                     )
+                                    lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
                                     conflictWinsCount++
                                     uploadedCount++
                                     bytesMoved += localFile.sizeBytes
@@ -566,23 +630,26 @@ class SyncViewModel(
                                         level = "CONFLICT",
                                         transport = transportLabel,
                                         action = "KEEP_MOST_RECENT_LOCAL_WIN",
-                                        fileName = localFile.fileName,
-                                        details = "KEEP MOST RECENT: Local revision on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer, SHA-256 ${localFile.sha256Hash.take(10)}…) replaced older remote revision from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, SHA-256 ${remoteFile.sha256Hash.take(10)}…).",
+                                        fileName = localFile.relativePath,
+                                        details = "KEEP MOST RECENT: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) replaced older Google Drive revision from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}).",
                                         bytesTransferred = localFile.sizeBytes
                                     )
                                 } else {
-                                    // Remote file is more recent -> Remote wins, overwrite local
+                                    // Remote file in Google Drive is more recent -> Remote wins, overwrite local path
                                     val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val updatedLocal = fileEngine.writeLocalFileContent(
-                                        pairLocalUri = pair.localUri,
+                                    val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                                    val updatedLocal = fileEngine.writeLocalFileOrDirectory(
+                                        pairLocalUriOrPath = canonicalPath,
                                         relativePath = remoteFile.relativePath,
                                         fileName = remoteFile.fileName,
-                                        content = remoteFile.contentPreview,
+                                        mimeType = remoteFile.mimeType,
+                                        rawBytes = rawBytes,
                                         targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                                     )
+                                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
                                     conflictWinsCount++
                                     downloadedCount++
-                                    bytesMoved += remoteFile.sizeBytes
+                                    bytesMoved += rawBytes.size.toLong()
                                     if (updatedLocal != null) {
                                         cacheWatchedFileLocally(pair.id, updatedLocal, remoteFile.sourceDeviceName)
                                     }
@@ -592,14 +659,15 @@ class SyncViewModel(
                                         level = "CONFLICT",
                                         transport = transportLabel,
                                         action = "KEEP_MOST_RECENT_REMOTE_WIN",
-                                        fileName = remoteFile.fileName,
-                                        details = "KEEP MOST RECENT: Remote revision from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer, SHA-256 ${remoteFile.sha256Hash.take(10)}…) overwrote older local file on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, SHA-256 ${localFile.sha256Hash.take(10)}…).",
-                                        bytesTransferred = remoteFile.sizeBytes
+                                        fileName = remoteFile.relativePath,
+                                        details = "KEEP MOST RECENT: Newer Google Drive file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
+                                        bytesTransferred = rawBytes.size.toLong()
                                     )
                                 }
                             }
 
                             ConflictPolicy.SOURCE_WINS -> {
+                                val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
                                 cloudRepository.upsertCloudFile(
                                     existingFileId = remoteFile.id,
                                     pairId = pair.id,
@@ -611,7 +679,7 @@ class SyncViewModel(
                                     sha256Hash = localFile.sha256Hash,
                                     sourceDeviceId = currentDeviceId,
                                     sourceDeviceName = currentDeviceName,
-                                    contentPreview = localFile.contentPreview,
+                                    contentPreview = payloadEnvelope,
                                     version = remoteFile.version + 1L
                                 )
                                 conflictWinsCount++
@@ -624,33 +692,35 @@ class SyncViewModel(
                                     level = "CONFLICT",
                                     transport = transportLabel,
                                     action = "SOURCE_WINS_OVERWRITE",
-                                    fileName = localFile.fileName,
-                                    details = "Local-Wins policy forced local revision of '${localFile.fileName}' (SHA-256 ${localFile.sha256Hash.take(10)}…) over remote version from ${remoteFile.sourceDeviceName}.",
+                                    fileName = localFile.relativePath,
+                                    details = "Local-Wins policy pushed '$canonicalPath/${localFile.relativePath}' to Google Drive over remote version from ${remoteFile.sourceDeviceName}.",
                                     bytesTransferred = localFile.sizeBytes
                                 )
                             }
 
                             ConflictPolicy.KEEP_BOTH -> {
-                                val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "txt")}"
-                                fileEngine.writeLocalFileContent(
-                                    pairLocalUri = pair.localUri,
+                                val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "bak")}"
+                                val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                                fileEngine.writeLocalFileOrDirectory(
+                                    pairLocalUriOrPath = canonicalPath,
                                     relativePath = conflictCopyName,
                                     fileName = conflictCopyName,
-                                    content = remoteFile.contentPreview,
+                                    mimeType = remoteFile.mimeType,
+                                    rawBytes = rawBytes,
                                     targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                                 )
                                 conflictWinsCount++
                                 downloadedCount++
-                                bytesMoved += remoteFile.sizeBytes
+                                bytesMoved += rawBytes.size.toLong()
                                 recordAuditLog(
                                     pairId = pair.id,
                                     pairName = pair.name,
                                     level = "CONFLICT",
                                     transport = transportLabel,
                                     action = "KEEP_BOTH_BRANCHED",
-                                    fileName = localFile.fileName,
-                                    details = "Keep-Both policy preserved local '${localFile.fileName}' and saved remote revision from ${remoteFile.sourceDeviceName} as '$conflictCopyName'.",
-                                    bytesTransferred = remoteFile.sizeBytes
+                                    fileName = localFile.relativePath,
+                                    details = "Keep-Both policy preserved local '${localFile.relativePath}' and saved remote revision as '$conflictCopyName'.",
+                                    bytesTransferred = rawBytes.size.toLong()
                                 )
                             }
                         }
@@ -659,8 +729,7 @@ class SyncViewModel(
             }
         }
 
-        // Refresh final file count and total size after sync
-        val finalScan = fileEngine.scanSyncTarget(pair.localUri, pair.includeSubfolders)
+        val finalScan = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
         val finalBytes = finalScan.sumOf { it.sizeBytes }
         val finalStatus = if (conflictWinsCount > 0) "CONFLICT_RESOLVED" else "SYNCED"
 
@@ -686,20 +755,7 @@ class SyncViewModel(
             syncedFilesCount = finalScan.size.toLong()
         )
 
-        val summary = "Synced '${pair.name}': $uploadedCount pushed, $downloadedCount pulled, $conflictWinsCount Keep-Most-Recent conflict(s) resolved, $unchangedCount unchanged."
-        if (uploadedCount == 0 && downloadedCount == 0 && conflictWinsCount == 0) {
-            recordAuditLog(
-                pairId = pair.id,
-                pairName = pair.name,
-                level = "INFO",
-                transport = transportLabel,
-                action = "HASH_VERIFIED_IN_SYNC",
-                fileName = "*",
-                details = "All ${finalScan.size} file(s) in '${pair.name}' verified identical via SHA-256 checksums across devices.",
-                bytesTransferred = 0L
-            )
-        }
-
+        val summary = "Synced '$canonicalPath': $uploadedCount uploaded, $downloadedCount downloaded, $conflictWinsCount conflict(s) resolved."
         _transferProgress.value = ActiveTransferProgress(
             isSyncing = false,
             currentPairName = pair.name,
@@ -709,29 +765,65 @@ class SyncViewModel(
             conflictsResolvedKeepRecent = conflictWinsCount,
             statusMessage = summary
         )
-        _bannerNotice.value = summary
+        if (uploadedCount > 0 || downloadedCount > 0 || conflictWinsCount > 0) {
+            _bannerNotice.value = summary
+        }
     }
 
-    /**
-     * Allows user to edit or create a file inside a SyncPair locally, or simulate an older/newer
-     * peer modification so the user can test and verify "Keep Most Recent File" conflict resolution!
-     */
+    private suspend fun uploadLocalItemToDriveAndBuildEnvelope(
+        pairFolderName: String,
+        localItem: ScannedFileItem
+    ): String {
+        if (localItem.isDirectory) {
+            googleDriveClient.ensureDriveFolderHierarchy(pairFolderName, localItem.relativePath)
+            return "${WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX}${localItem.relativePath}"
+        }
+        val driveFileId = googleDriveClient.uploadBinaryFileToDrive(
+            pairFolderName = pairFolderName,
+            relativePath = localItem.relativePath,
+            fileName = localItem.fileName,
+            mimeType = localItem.mimeType,
+            rawBytes = localItem.rawBytes
+        ).getOrDefault("")
+        return fileEngine.encodePayloadEnvelope(driveFileId = driveFileId, bytes = localItem.rawBytes)
+    }
+
+    private suspend fun downloadRemoteBytesFromDriveOrEnvelope(
+        remoteFile: CloudSyncFile
+    ): ByteArray {
+        if (remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
+            remoteFile.contentPreview.startsWith(WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX)
+        ) {
+            return ByteArray(0)
+        }
+        val driveFileId = fileEngine.extractDriveFileId(remoteFile.contentPreview)
+        if (driveFileId.isNotBlank()) {
+            val driveBytes = googleDriveClient.downloadBinaryFileFromDrive(driveFileId).getOrNull()
+            if (driveBytes != null && driveBytes.isNotEmpty()) {
+                return driveBytes
+            }
+        }
+        return fileEngine.decodeRawBytesFromEnvelope(remoteFile.contentPreview)
+    }
+
     fun saveOrSimulateFileRevision(
         pair: SyncPair,
         relativePath: String,
         fileName: String,
         newContent: String,
-        simulateOrigin: String // "LOCAL_NOW", "REMOTE_NEWER", "REMOTE_OLDER"
+        simulateOrigin: String
     ) {
         viewModelScope.launch {
+            val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
             val nowMs = System.currentTimeMillis()
             val bytes = newContent.toByteArray(Charsets.UTF_8)
             val sha = fileEngine.computeSha256(bytes)
+            val envelope = fileEngine.encodePayloadEnvelope(driveFileId = "", bytes = bytes)
 
             when (simulateOrigin) {
                 "LOCAL_NOW" -> {
                     val saved = fileEngine.writeLocalFileContent(
-                        pairLocalUri = pair.localUri,
+                        pairLocalUri = canonicalPath,
                         relativePath = relativePath,
                         fileName = fileName,
                         content = newContent,
@@ -745,22 +837,17 @@ class SyncViewModel(
                             level = "INFO",
                             transport = "LOCAL_ENGINE",
                             action = "LOCAL_FILE_MODIFIED",
-                            fileName = fileName,
-                            details = "Modified '$relativePath' locally on $currentDeviceName (timestamp ${formatEpochMs(nowMs)}, SHA-256 ${sha.take(12)}…).",
+                            fileName = "$canonicalPath/$relativePath",
+                            details = "Saved '$canonicalPath/$relativePath' locally on $currentDeviceName (timestamp ${formatEpochMs(nowMs)}, SHA-256 ${sha.take(12)}…).",
                             bytesTransferred = saved.sizeBytes
                         )
-                        if (pair.autoSync) {
-                            executeSyncForPair(pair)
-                        } else {
-                            _bannerNotice.value = "Saved '$fileName' locally. Tap Sync to resolve across devices."
-                        }
+                        executeSyncForPair(pair)
                     }
                 }
 
                 "REMOTE_NEWER" -> {
-                    // Push a remote revision with timestamp +45 seconds newer from a peer device, then run Keep Most Recent sync
                     val newerMs = nowMs + 45_000L
-                    val peerName = "Galaxy Tab S10 Ultra (Peer)"
+                    val peerName = "Secondary Android Device (Peer)"
                     val existingCloud = (cloudFilesState.value as? UiState.Success)?.data
                         .orEmpty()
                         .firstOrNull { it.pairId == pair.id && it.relativePath == relativePath }
@@ -773,30 +860,18 @@ class SyncViewModel(
                         sizeBytes = bytes.size.toLong(),
                         lastModifiedEpochMs = newerMs,
                         sha256Hash = sha,
-                        sourceDeviceId = "dev_galaxy_tab_peer",
+                        sourceDeviceId = "dev_secondary_peer",
                         sourceDeviceName = peerName,
-                        contentPreview = newContent,
+                        contentPreview = envelope,
                         version = (existingCloud?.version ?: 1L) + 1L
                     )
-                    recordAuditLog(
-                        pairId = pair.id,
-                        pairName = pair.name,
-                        level = "INFO",
-                        transport = "CLOUD",
-                        action = "PEER_REVISION_DETECTED",
-                        fileName = fileName,
-                        details = "Detected newer peer revision for '$relativePath' from $peerName (timestamp ${formatEpochMs(newerMs)}, SHA-256 ${sha.take(12)}…). Triggering Keep-Most-Recent resolution...",
-                        bytesTransferred = bytes.size.toLong()
-                    )
-                    delay(250)
+                    delay(200)
                     executeSyncForPair(pair)
                 }
 
                 "REMOTE_OLDER" -> {
-                    // Push a remote revision with timestamp -120 seconds older from a peer device, then run Keep Most Recent sync
-                    // So the local file on THIS device wins!
                     val olderMs = (nowMs - 120_000L).coerceAtLeast(1000L)
-                    val peerName = "Pixel 8a (Secondary Peer)"
+                    val peerName = "Secondary Android Device (Peer)"
                     val existingCloud = (cloudFilesState.value as? UiState.Success)?.data
                         .orEmpty()
                         .firstOrNull { it.pairId == pair.id && it.relativePath == relativePath }
@@ -809,22 +884,12 @@ class SyncViewModel(
                         sizeBytes = bytes.size.toLong(),
                         lastModifiedEpochMs = olderMs,
                         sha256Hash = sha,
-                        sourceDeviceId = "dev_pixel_8a_peer",
+                        sourceDeviceId = "dev_secondary_peer",
                         sourceDeviceName = peerName,
-                        contentPreview = newContent,
+                        contentPreview = envelope,
                         version = (existingCloud?.version ?: 1L) + 1L
                     )
-                    recordAuditLog(
-                        pairId = pair.id,
-                        pairName = pair.name,
-                        level = "WARN",
-                        transport = "CLOUD",
-                        action = "STALE_PEER_REVISION_DETECTED",
-                        fileName = fileName,
-                        details = "Detected older stale revision for '$relativePath' from $peerName (timestamp ${formatEpochMs(olderMs)}, 120s older than local). Triggering Keep-Most-Recent resolution...",
-                        bytesTransferred = bytes.size.toLong()
-                    )
-                    delay(250)
+                    delay(200)
                     executeSyncForPair(pair)
                 }
             }
@@ -878,7 +943,7 @@ class SyncViewModel(
                 transport = "WIFI_DIRECT",
                 action = "P2P_SOCKET_LISTEN",
                 fileName = "${fileEngine.resolveLocalIpv4Address()}:8988",
-                details = "Started Wi-Fi Direct / LAN TCP ServerSocket on ${fileEngine.resolveLocalIpv4Address()}:8988 with Keep-Most-Recent conflict resolution.",
+                details = "Started Wi-Fi Direct / LAN TCP ServerSocket on ${fileEngine.resolveLocalIpv4Address()}:8988.",
                 bytesTransferred = 0L
             )
             _bannerNotice.value = "P2P Socket Server listening on ${fileEngine.resolveLocalIpv4Address()}:8988"
@@ -891,8 +956,9 @@ class SyncViewModel(
                     ?: (syncPairsState.value as? UiState.Success)?.data?.firstOrNull()
 
                 if (targetPair != null) {
+                    val canonicalPath = fileEngine.resolveToCanonicalStoragePath(targetPair.localUri)
                     val currentLocal = fileEngine.scanSyncTarget(
-                        targetPair.localUri,
+                        canonicalPath,
                         targetPair.includeSubfolders
                     ).associateBy { it.relativePath }
 
@@ -901,11 +967,12 @@ class SyncViewModel(
                         val shouldApply = existing == null ||
                             (existing.sha256Hash != inc.sha256Hash && inc.lastModifiedEpochMs >= existing.lastModifiedEpochMs)
                         if (shouldApply) {
-                            val written = fileEngine.writeLocalFileContent(
-                                pairLocalUri = targetPair.localUri,
+                            val written = fileEngine.writeLocalFileOrDirectory(
+                                pairLocalUriOrPath = canonicalPath,
                                 relativePath = inc.relativePath,
                                 fileName = inc.fileName,
-                                content = inc.contentPreview,
+                                mimeType = inc.mimeType,
+                                rawBytes = inc.rawBytes,
                                 targetLastModifiedEpochMs = inc.lastModifiedEpochMs
                             )
                             if (written != null) {
@@ -917,22 +984,11 @@ class SyncViewModel(
                                     level = if (existing != null) "CONFLICT" else "SUCCESS",
                                     transport = "WIFI_DIRECT",
                                     action = if (existing != null) "P2P_KEEP_MOST_RECENT_WIN" else "P2P_FILE_RECEIVED",
-                                    fileName = inc.fileName,
-                                    details = "Received '${inc.relativePath}' over Wi-Fi Direct TCP Socket from $peerDeviceName (${formatBytes(inc.sizeBytes)}, timestamp ${formatEpochMs(inc.lastModifiedEpochMs)}).",
+                                    fileName = "$canonicalPath/${inc.relativePath}",
+                                    details = "Received '$canonicalPath/${inc.relativePath}' over Wi-Fi Direct TCP Socket from $peerDeviceName (${formatBytes(inc.sizeBytes)}).",
                                     bytesTransferred = inc.sizeBytes
                                 )
                             }
-                        } else {
-                            recordAuditLog(
-                                pairId = targetPair.id,
-                                pairName = targetPair.name,
-                                level = "CONFLICT",
-                                transport = "WIFI_DIRECT",
-                                action = "P2P_KEEP_MOST_RECENT_SKIPPED_OLDER",
-                                fileName = inc.fileName,
-                                details = "Skipped older incoming Wi-Fi Direct file '${inc.relativePath}' from $peerDeviceName (${formatEpochMs(inc.lastModifiedEpochMs)} < local ${formatEpochMs(existing?.lastModifiedEpochMs ?: 0L)}).",
-                                bytesTransferred = 0L
-                            )
                         }
                     }
                 }
@@ -943,9 +999,10 @@ class SyncViewModel(
 
     fun pushPairOverWifiDirectSocket(pair: SyncPair, targetHostIp: String, targetPort: Int = 8988) {
         viewModelScope.launch {
-            val files = fileEngine.scanSyncTarget(pair.localUri, pair.includeSubfolders)
+            val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
+            val files = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
             val totalBytes = files.sumOf { it.sizeBytes }
-            _bannerNotice.value = "Transferring ${files.size} file(s) from '${pair.name}' to $targetHostIp:$targetPort..."
+            _bannerNotice.value = "Sending ${files.size} item(s) from '$canonicalPath' to $targetHostIp:$targetPort..."
 
             val result = fileEngine.pushFilesOverDirectSocket(
                 targetHostIp = targetHostIp,
@@ -960,7 +1017,7 @@ class SyncViewModel(
                     level = "SUCCESS",
                     transport = "WIFI_DIRECT",
                     action = "P2P_SOCKET_TRANSFER_COMPLETE",
-                    fileName = "${files.size} files",
+                    fileName = "${files.size} items",
                     details = "$msg over TCP socket $targetHostIp:$targetPort (${formatBytes(totalBytes)}).",
                     bytesTransferred = totalBytes
                 )
@@ -973,10 +1030,10 @@ class SyncViewModel(
                     transport = "WIFI_DIRECT",
                     action = "P2P_SOCKET_TRANSFER_FAILED",
                     fileName = "$targetHostIp:$targetPort",
-                    details = "Direct socket connection to $targetHostIp:$targetPort failed: ${err.localizedMessage}. Ensure the target device is hosting the P2P Sync Socket on port $targetPort.",
+                    details = "Direct socket transfer to $targetHostIp:$targetPort failed: ${err.localizedMessage}.",
                     bytesTransferred = 0L
                 )
-                _bannerNotice.value = "P2P transfer to $targetHostIp:$targetPort failed: ${err.localizedMessage}"
+                _bannerNotice.value = "P2P transfer failed: ${err.localizedMessage}"
             }
         }
     }
@@ -984,7 +1041,7 @@ class SyncViewModel(
     fun clearLocalAuditLogs() {
         viewModelScope.launch {
             localDao.clearAllLogs()
-            _bannerNotice.value = "Cleared local Room audit log cache."
+            _bannerNotice.value = "Cleared local activity log."
         }
     }
 
@@ -993,7 +1050,7 @@ class SyncViewModel(
         val cloudLogs = (cloudLogsState.value as? UiState.Success)?.data.orEmpty()
         val sb = StringBuilder()
         sb.appendLine("======================================================================")
-        sb.appendLine("SYNCPULSE MULTI-DEVICE SYNCHRONIZATION & CONFLICT AUDIT LOG")
+        sb.appendLine("SAGESAVESYNC MULTI-DEVICE SYNCHRONIZATION & GOOGLE DRIVE AUDIT LOG")
         sb.appendLine("Generated by: $currentDeviceName ($currentDeviceId)")
         sb.appendLine("Export Timestamp: ${formatEpochMs(System.currentTimeMillis())}")
         sb.appendLine("Local Entries: ${localLogs.size} | Cloud Fleet Entries: ${cloudLogs.size}")
@@ -1002,7 +1059,7 @@ class SyncViewModel(
 
         localLogs.forEach { log ->
             sb.appendLine("[${formatEpochMs(log.timestampEpochMs)}] [${log.level}] [${log.transport}] [${log.action}]")
-            sb.appendLine("  Pair: ${log.pairName} | File: ${log.fileName} | Device: ${log.deviceName} | Bytes: ${log.bytesTransferred}")
+            sb.appendLine("  Folder: ${log.pairName} | File: ${log.fileName} | Device: ${log.deviceName} | Bytes: ${log.bytesTransferred}")
             sb.appendLine("  Details: ${log.details}")
             sb.appendLine("----------------------------------------------------------------------")
         }
