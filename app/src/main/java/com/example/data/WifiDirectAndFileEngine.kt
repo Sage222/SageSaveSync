@@ -557,6 +557,21 @@ class WifiDirectAndFileEngine(private val context: Context) {
     }
 
     /**
+     * Encodes a FileJump file ID (`FJ_V1:<fileJumpId>|<previewOrInlineB64>`) when FileJump is used
+     * as the primary binary storage backend.
+     */
+    fun encodeFileJumpEnvelope(fileJumpId: String, bytes: ByteArray): String {
+        val slice = if (bytes.size <= 64_000) bytes else bytes.copyOfRange(0, 2048)
+        val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+        return "$FILEJUMP_PAYLOAD_PREFIX$fileJumpId|$b64"
+    }
+
+    fun extractFileJumpId(contentPreview: String): String {
+        if (!contentPreview.startsWith(FILEJUMP_PAYLOAD_PREFIX)) return ""
+        return contentPreview.removePrefix(FILEJUMP_PAYLOAD_PREFIX).substringBefore('|', "").trim()
+    }
+
+    /**
      * Encodes raw binary bytes into either:
      * - An inline Base64 envelope (if <= 450 KB) for single-document Firestore sync, OR
      * - A multi-chunk envelope header (`CHUNKED_V1:<totalChunks>|<previewB64>`) when > 450 KB
@@ -615,6 +630,14 @@ class WifiDirectAndFileEngine(private val context: Context) {
      */
     fun decodeRawBytesFromEnvelope(contentPreview: String): ByteArray {
         if (contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) return ByteArray(0)
+        if (contentPreview.startsWith(FILEJUMP_PAYLOAD_PREFIX)) {
+            val b64 = contentPreview.removePrefix(FILEJUMP_PAYLOAD_PREFIX).substringAfter('|', "")
+            return try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                ByteArray(0)
+            }
+        }
         if (contentPreview.startsWith(CHUNKED_PAYLOAD_PREFIX)) {
             val b64 = contentPreview.removePrefix(CHUNKED_PAYLOAD_PREFIX).substringAfter('|', "")
             return try {
@@ -641,19 +664,19 @@ class WifiDirectAndFileEngine(private val context: Context) {
         if (mimeType == FOLDER_MIME_TYPE || contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) {
             return "[Directory / Subfolder]"
         }
-        val chunkedPrefix = if (isChunkedEnvelope(contentPreview)) {
-            val chunks = extractChunkCount(contentPreview)
-            "[Firebase Multi-Chunk Binary • $chunks chunks] "
-        } else {
-            ""
+        val fileJumpId = extractFileJumpId(contentPreview)
+        val storagePrefix = when {
+            fileJumpId.isNotBlank() -> "[FileJump /SageSaveSync • File #$fileJumpId] "
+            isChunkedEnvelope(contentPreview) -> "[Firebase Multi-Chunk • ${extractChunkCount(contentPreview)} chunks] "
+            else -> ""
         }
         val bytes = decodeRawBytesFromEnvelope(contentPreview)
-        if (bytes.isEmpty()) return "${chunkedPrefix}[Empty file • 0 bytes]"
+        if (bytes.isEmpty()) return "${storagePrefix}[Empty file • 0 bytes]"
         val isText = bytes.take(256).none { it == 0.toByte() }
         return if (isText) {
-            chunkedPrefix + String(bytes, 0, minOf(bytes.size, 500), Charsets.UTF_8)
+            storagePrefix + String(bytes, 0, minOf(bytes.size, 500), Charsets.UTF_8)
         } else {
-            "${chunkedPrefix}[Binary Data / Game Save • ${bytes.size} bytes preview]"
+            "${storagePrefix}[Binary Data / Game Save • ${bytes.size} bytes preview]"
         }
     }
 
@@ -1002,6 +1025,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
         const val FOLDER_PAYLOAD_PREFIX = "DIR_ENTRY:"
         const val BINARY_PAYLOAD_PREFIX = "B64:"
         const val CHUNKED_PAYLOAD_PREFIX = "CHUNKED_V1:"
+        const val FILEJUMP_PAYLOAD_PREFIX = "FJ_V1:"
         const val MAX_INLINE_BINARY_BYTES = 450_000
         const val MAX_TOTAL_SYNC_FILE_BYTES = 25 * 1024 * 1024
     }

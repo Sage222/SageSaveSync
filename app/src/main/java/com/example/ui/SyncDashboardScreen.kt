@@ -37,9 +37,13 @@ import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -73,10 +77,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.CloudSyncFile
 import com.example.data.ConflictPolicy
+import com.example.data.FileJumpStatus
 import com.example.data.LocalWatchedFileEntity
 import com.example.data.SyncDevice
 import com.example.data.SyncDirection
@@ -93,10 +100,12 @@ fun SyncPairsDashboardTab(
     syncPairsState: UiState<List<SyncPair>>,
     devicesState: UiState<List<SyncDevice>>,
     transferProgress: ActiveTransferProgress,
+    fileJumpStatus: FileJumpStatus,
     hasAllFilesAccess: Boolean,
     fileEngine: WifiDirectAndFileEngine,
     currentDeviceName: String,
     onRequestAllFilesAccess: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSyncAllNow: () -> Unit,
     onSyncSinglePair: (SyncPair) -> Unit,
     onCreateSyncPair: (
@@ -205,23 +214,41 @@ fun SyncPairsDashboardTab(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CloudDone,
-                                contentDescription = "Firebase Cloud Sync Active",
-                                tint = EmeraldSync,
+                                imageVector = if (fileJumpStatus.hasToken) Icons.Default.CloudDone else Icons.Default.CloudQueue,
+                                contentDescription = "FileJump Cloud Storage Status",
+                                tint = if (fileJumpStatus.hasToken) EmeraldSync else AmberConflict,
                                 modifier = Modifier.size(24.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Firebase Multi-Chunk Binary Cloud Sync",
+                                    text = "FileJump Cloud Storage (/SageSaveSync)",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Connected via Google Sign-In • Automatic multi-MB chunking & real-time folder download active",
+                                    text = fileJumpStatus.statusText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (fileJumpStatus.hasToken) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        AmberConflict
+                                    }
                                 )
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.testTag("dashboard_filejump_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "FileJump Settings",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (fileJumpStatus.hasToken) "Settings" else "Set API Key")
                         }
                     }
 
@@ -541,7 +568,7 @@ private fun SyncPairCard(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Firebase Cloud • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
+                            text = "FileJump: /SageSaveSync/${pair.name} • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (existsLocally) EmeraldSync else AmberConflict
                         )
@@ -1351,3 +1378,196 @@ private fun FileRevisionAndConflictDialog(
         }
     )
 }
+
+@Composable
+fun SageSaveSyncSettingsDialog(
+    fileJumpStatus: FileJumpStatus,
+    initialApiToken: String,
+    hasAllFilesAccess: Boolean,
+    onSaveFileJumpSettings: (apiToken: String, syncAcrossDevices: Boolean) -> Unit,
+    onRequestAllFilesAccess: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var apiTokenInput by remember(initialApiToken) { mutableStateOf(initialApiToken) }
+    var syncAcrossDevices by remember(fileJumpStatus.syncTokenAcrossDevices) {
+        mutableStateOf(fileJumpStatus.syncTokenAcrossDevices)
+    }
+    var showTokenPlaintext by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Settings,
+                contentDescription = "Settings",
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text(
+                text = "SageSaveSync Settings",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                // 1. FileJump API Configuration Section
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = if (fileJumpStatus.hasToken) EmeraldSync else AmberConflict,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "FileJump Cloud Storage (/SageSaveSync)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = fileJumpStatus.statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (fileJumpStatus.isConnected) EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Generate your API Bearer Token in your FileJump account under Settings → API. All synced folders and files are stored under /SageSaveSync on your FileJump drive. Your token is saved locally in app settings (never compiled into the APK).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = apiTokenInput,
+                    onValueChange = { apiTokenInput = it },
+                    label = { Text("FileJump API Token (Bearer)") },
+                    placeholder = { Text("Paste your FileJump API token...") },
+                    singleLine = true,
+                    visualTransformation = if (showTokenPlaintext) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showTokenPlaintext = !showTokenPlaintext }) {
+                            Icon(
+                                imageVector = if (showTokenPlaintext) {
+                                    Icons.Default.VisibilityOff
+                                } else {
+                                    Icons.Default.Visibility
+                                },
+                                contentDescription = if (showTokenPlaintext) "Hide token" else "Show token"
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_filejump_token_input")
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Sync API Token Across My Devices",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Automatically configures your other signed-in devices via your private account",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = syncAcrossDevices,
+                        onCheckedChange = { syncAcrossDevices = it }
+                    )
+                }
+
+                if (apiTokenInput.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                apiTokenInput = ""
+                                onSaveFileJumpSettings("", syncAcrossDevices)
+                            }
+                        ) {
+                            Text("Clear Token", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+                // 2. All Files Access Permission Section
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Device Storage ('Manage All Files')",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = if (hasAllFilesAccess) {
+                                "Granted • Exact /storage/emulated/0/... folder sync enabled"
+                            } else {
+                                "Not Granted • Required to create synced folders on this device"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasAllFilesAccess) EmeraldSync else AmberConflict
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRequestAllFilesAccess,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(if (hasAllFilesAccess) "Settings" else "Grant")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSaveFileJumpSettings(apiTokenInput.trim(), syncAcrossDevices)
+                    onDismiss()
+                },
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.testTag("settings_save_filejump_button")
+            ) {
+                Text("Save & Connect FileJump")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+

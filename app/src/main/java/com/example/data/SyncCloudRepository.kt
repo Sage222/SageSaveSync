@@ -138,6 +138,81 @@ class SyncCloudRepository(
         )
     }
 
+    fun observeFileJumpSettings(userId: String): Flow<UserCloudSettings?> = flow {
+        val path = "users/$userId/settings/filejump"
+        emitAll(
+            db.collection("users").document(userId).collection("settings").document("filejump")
+                .snapshots()
+                .map { snapshot ->
+                    if (snapshot.exists()) {
+                        snapshot.toObject(
+                            UserCloudSettings::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                    } else {
+                        null
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun upsertFileJumpSettings(
+        fileJumpApiToken: String,
+        rootFolderName: String = "SageSaveSync",
+        syncTokenAcrossDevices: Boolean = true
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/settings/filejump"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+                .collection("settings").document("filejump")
+            docPath = docRef.path
+
+            val safeToken = if (syncTokenAcrossDevices) fileJumpApiToken.trim().take(500) else ""
+            val safeRoot = rootFolderName.trim().take(100).ifBlank { "SageSaveSync" }
+
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "fileJumpApiToken" to safeToken,
+                        "rootFolderName" to safeRoot,
+                        "syncTokenAcrossDevices" to syncTokenAcrossDevices,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "fileJumpApiToken" to safeToken,
+                        "rootFolderName" to safeRoot,
+                        "syncTokenAcrossDevices" to syncTokenAcrossDevices,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun createSyncPair(
         pairId: String,
         name: String,

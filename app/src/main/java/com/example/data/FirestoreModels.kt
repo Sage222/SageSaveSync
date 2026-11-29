@@ -179,6 +179,18 @@ data class SyncDevice(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
+data class UserCloudSettings(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val fileJumpApiToken: String = "",
+    val rootFolderName: String = "SageSaveSync",
+    val syncTokenAcrossDevices: Boolean = true,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
     data class Success<T>(val data: T) : UiState<T>

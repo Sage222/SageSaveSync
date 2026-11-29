@@ -72,6 +72,15 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidUserSetting(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.fileJumpApiToken is string && data.fileJumpApiToken.size() <= 500 &&
+             data.rootFolderName is string && data.rootFolderName.size() >= 1 && data.rootFolderName.size() <= 100 &&
+             data.syncTokenAcrossDevices is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidCloudSyncLog(data, userId) {
       return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
              data.pairId is string && data.pairId.size() <= 128 &&
@@ -200,6 +209,37 @@ service cloud.firestore {
                        ]);
 
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(chunkId);
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(settingId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'fileJumpApiToken', 'rootFolderName',
+                         'syncTokenAcrossDevices', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'fileJumpApiToken', 'rootFolderName',
+                         'syncTokenAcrossDevices', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserSetting(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(settingId) &&
+                       isValidUserSetting(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'fileJumpApiToken', 'rootFolderName',
+                         'syncTokenAcrossDevices', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(settingId);
     }
 
     match /users/{userId}/sync_logs/{logId} {

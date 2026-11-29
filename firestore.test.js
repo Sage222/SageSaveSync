@@ -299,4 +299,32 @@ test("Authenticated owner: CloudSyncLog and SyncDevice create and list succeed, 
       .doc("file_notes_1_chunk_0")
       .get()
   );
+
+  // Owner-only FileJump settings in /users/{userId}/settings/filejump
+  const settingRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("settings")
+    .doc("filejump");
+
+  await assertSucceeds(
+    settingRef.set({
+      userId: ALICE_UID,
+      fileJumpApiToken: "fj_live_token_example_123",
+      rootFolderName: "SageSaveSync",
+      syncTokenAcrossDevices: true,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  await assertSucceeds(settingRef.get());
+  await assertFails(
+    bobDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("settings")
+      .doc("filejump")
+      .get()
+  );
 });

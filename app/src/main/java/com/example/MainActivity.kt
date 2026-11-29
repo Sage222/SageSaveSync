@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.FolderCopy
@@ -81,12 +82,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.FileJumpClient
 import com.example.data.LocalSyncDatabase
 import com.example.data.SyncCloudRepository
 import com.example.data.WifiDirectAndFileEngine
 import com.example.ui.AuthScreen
 import com.example.ui.FileExplorerAndConflictLabTab
 import com.example.ui.FullAuditLogsTab
+import com.example.ui.SageSaveSyncSettingsDialog
 import com.example.ui.SyncPairsDashboardTab
 import com.example.ui.SyncViewModel
 import com.example.ui.WifiDirectAndPeersTab
@@ -249,17 +252,19 @@ fun SageSaveSyncAuthenticatedShell(
                 val cloudRepo = SyncCloudRepository(firestore)
                 val localDb = LocalSyncDatabase.getInstance(app)
                 val fileEngine = WifiDirectAndFileEngine(app)
+                val fileJumpClient = FileJumpClient(app)
                 SyncViewModel(
                     cloudRepository = cloudRepo,
                     localDao = localDb.localSyncDao(),
                     fileEngine = fileEngine,
+                    fileJumpClient = fileJumpClient,
                     currentUserId = currentUserId
                 )
             }
         }
     )
 
-    // Refresh MANAGE_EXTERNAL_STORAGE permission status and auto-authorize Google Drive when returning to app
+    // Refresh MANAGE_EXTERNAL_STORAGE permission status when returning to app
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -282,12 +287,32 @@ fun SageSaveSyncAuthenticatedShell(
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
     val bannerNotice by viewModel.bannerNotice.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
+    val fileJumpStatus by viewModel.fileJumpStatus.collectAsStateWithLifecycle()
     val selectedLogLevelFilter by viewModel.selectedLogLevelFilter.collectAsStateWithLifecycle()
     val selectedTransportFilter by viewModel.selectedTransportFilter.collectAsStateWithLifecycle()
     val logSearchQuery by viewModel.logSearchQuery.collectAsStateWithLifecycle()
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var selectedExplorerPairId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showSettingsDialog) {
+        SageSaveSyncSettingsDialog(
+            fileJumpStatus = fileJumpStatus,
+            initialApiToken = viewModel.fileJumpClient.getApiToken(),
+            hasAllFilesAccess = hasAllFilesAccess,
+            onSaveFileJumpSettings = { apiToken, syncAcrossDevices ->
+                viewModel.saveAndTestFileJumpSettings(
+                    apiToken = apiToken,
+                    syncAcrossDevices = syncAcrossDevices
+                )
+            },
+            onRequestAllFilesAccess = {
+                launchManageAllFilesSettings(context)
+            },
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
 
     // Mandatory BackHandler on non-home tabs per navigation guidelines
     BackHandler(enabled = selectedTabIndex != 0) {
@@ -387,6 +412,20 @@ fun SageSaveSyncAuthenticatedShell(
                                 imageVector = Icons.Default.Sync,
                                 contentDescription = "Sync All Now",
                                 tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = { showSettingsDialog = true },
+                            modifier = Modifier.testTag("topbar_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Settings & FileJump API Key",
+                                tint = if (fileJumpStatus.hasToken) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         }
                         IconButton(
@@ -512,10 +551,14 @@ fun SageSaveSyncAuthenticatedShell(
                                 devicesState = devicesState,
                                 transferProgress = transferProgress,
                                 hasAllFilesAccess = hasAllFilesAccess,
+                                fileJumpStatus = fileJumpStatus,
                                 currentDeviceName = viewModel.currentDeviceName,
                                 fileEngine = viewModel.fileEngine,
                                 onRequestAllFilesAccess = {
                                     launchManageAllFilesSettings(context)
+                                },
+                                onOpenSettings = {
+                                    showSettingsDialog = true
                                 },
                                 onSyncAllNow = { viewModel.syncAllPairsNow() },
                                 onSyncSinglePair = { pair -> viewModel.syncSinglePairNow(pair) },
