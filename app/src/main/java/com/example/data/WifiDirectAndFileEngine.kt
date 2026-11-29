@@ -286,17 +286,16 @@ class WifiDirectAndFileEngine(private val context: Context) {
     private fun scanLocalFile(file: File, rootDir: File): ScannedFileItem {
         val relPath = file.relativeTo(rootDir).path.replace("\\", "/").ifBlank { file.name }
         val bytes = try {
-            // Read up to 520KB for direct inline cloud transfer + full bytes for Drive/P2P
-            if (file.length() <= MAX_INLINE_BINARY_BYTES) {
+            if (file.length() <= MAX_TOTAL_SYNC_FILE_BYTES) {
                 file.readBytes()
             } else {
-                file.inputStream().use { it.readNBytes(MAX_INLINE_BINARY_BYTES) }
+                file.inputStream().use { it.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES) }
             }
         } catch (_: Exception) {
             ByteArray(0)
         }
         val sha256 = computeSha256(bytes)
-        val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
+        val encodedPayload = encodePayloadEnvelope(bytes = bytes)
         return ScannedFileItem(
             relativePath = relPath,
             fileName = file.name,
@@ -340,13 +339,13 @@ class WifiDirectAndFileEngine(private val context: Context) {
         }
 
         val bytes = try {
-            resolver.openInputStream(uri)?.use { it.readNBytes(MAX_INLINE_BINARY_BYTES) } ?: ByteArray(0)
+            resolver.openInputStream(uri)?.use { it.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES) } ?: ByteArray(0)
         } catch (_: Exception) {
             ByteArray(0)
         }
         if (sizeBytes <= 0L) sizeBytes = bytes.size.toLong()
         val sha256 = computeSha256(bytes)
-        val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
+        val encodedPayload = encodePayloadEnvelope(bytes = bytes)
 
         return ScannedFileItem(
             relativePath = displayName,
@@ -422,13 +421,13 @@ class WifiDirectAndFileEngine(private val context: Context) {
                         } else {
                             val bytes = try {
                                 resolver.openInputStream(docUri)?.use { stream ->
-                                    stream.readNBytes(MAX_INLINE_BINARY_BYTES)
+                                    stream.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES)
                                 } ?: ByteArray(0)
                             } catch (_: Exception) {
                                 ByteArray(0)
                             }
                             val sha = computeSha256(bytes)
-                            val encodedPayload = encodePayloadEnvelope(driveFileId = "", bytes = bytes)
+                            val encodedPayload = encodePayloadEnvelope(bytes = bytes)
                             results.add(
                                 ScannedFileItem(
                                     relativePath = relPath,
@@ -558,28 +557,72 @@ class WifiDirectAndFileEngine(private val context: Context) {
     }
 
     /**
-     * Encodes an optional Google Drive File ID + raw binary bytes into a compact Base64 envelope
-     * so both Google Drive AND direct binary replication work seamlessly for any file type.
+     * Encodes raw binary bytes into either:
+     * - An inline Base64 envelope (if <= 450 KB) for single-document Firestore sync, OR
+     * - A multi-chunk envelope header (`CHUNKED_V1:<totalChunks>|<previewB64>`) when > 450 KB
+     *   (the chunks themselves are stored in `/users/{userId}/file_chunks`).
      */
-    fun encodePayloadEnvelope(driveFileId: String, bytes: ByteArray): String {
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        return "$BINARY_PAYLOAD_PREFIX$driveFileId|$b64"
+    fun encodePayloadEnvelope(bytes: ByteArray): String {
+        return if (bytes.size <= MAX_INLINE_BINARY_BYTES) {
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            "$BINARY_PAYLOAD_PREFIX|$b64"
+        } else {
+            val chunkCount = (bytes.size + MAX_INLINE_BINARY_BYTES - 1) / MAX_INLINE_BINARY_BYTES
+            val previewSlice = bytes.copyOfRange(0, minOf(bytes.size, 1024))
+            val previewB64 = Base64.encodeToString(previewSlice, Base64.NO_WRAP)
+            "$CHUNKED_PAYLOAD_PREFIX$chunkCount|$previewB64"
+        }
+    }
+
+    fun isChunkedEnvelope(contentPreview: String): Boolean {
+        return contentPreview.startsWith(CHUNKED_PAYLOAD_PREFIX)
+    }
+
+    fun extractChunkCount(contentPreview: String): Int {
+        if (!isChunkedEnvelope(contentPreview)) return 0
+        val countStr = contentPreview.removePrefix(CHUNKED_PAYLOAD_PREFIX).substringBefore('|', "0")
+        return countStr.toIntOrNull()?.coerceIn(1, 500) ?: 0
+    }
+
+    fun splitBytesIntoBase64Chunks(bytes: ByteArray): List<String> {
+        if (bytes.isEmpty()) return listOf(Base64.encodeToString(ByteArray(0), Base64.NO_WRAP))
+        val chunks = mutableListOf<String>()
+        var offset = 0
+        while (offset < bytes.size) {
+            val end = minOf(offset + MAX_INLINE_BINARY_BYTES, bytes.size)
+            val slice = bytes.copyOfRange(offset, end)
+            chunks.add(Base64.encodeToString(slice, Base64.NO_WRAP))
+            offset = end
+        }
+        return chunks
+    }
+
+    fun reassembleBase64Chunks(base64Chunks: List<String>): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        for (chunkB64 in base64Chunks) {
+            val decoded = try {
+                Base64.decode(chunkB64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                ByteArray(0)
+            }
+            out.write(decoded)
+        }
+        return out.toByteArray()
     }
 
     /**
-     * Extracts the Google Drive File ID (if present) from a payload envelope.
-     */
-    fun extractDriveFileId(contentPreview: String): String {
-        if (!contentPreview.startsWith(BINARY_PAYLOAD_PREFIX)) return ""
-        val remainder = contentPreview.removePrefix(BINARY_PAYLOAD_PREFIX)
-        return remainder.substringBefore('|', "")
-    }
-
-    /**
-     * Decodes raw binary bytes from a payload envelope (or plain text if legacy).
+     * Decodes raw binary bytes from an inline payload envelope (or plain text if legacy).
      */
     fun decodeRawBytesFromEnvelope(contentPreview: String): ByteArray {
         if (contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) return ByteArray(0)
+        if (contentPreview.startsWith(CHUNKED_PAYLOAD_PREFIX)) {
+            val b64 = contentPreview.removePrefix(CHUNKED_PAYLOAD_PREFIX).substringAfter('|', "")
+            return try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                ByteArray(0)
+            }
+        }
         if (contentPreview.startsWith(BINARY_PAYLOAD_PREFIX)) {
             val b64 = contentPreview.removePrefix(BINARY_PAYLOAD_PREFIX).substringAfter('|', "")
             return try {
@@ -598,15 +641,19 @@ class WifiDirectAndFileEngine(private val context: Context) {
         if (mimeType == FOLDER_MIME_TYPE || contentPreview.startsWith(FOLDER_PAYLOAD_PREFIX)) {
             return "[Directory / Subfolder]"
         }
+        val chunkedPrefix = if (isChunkedEnvelope(contentPreview)) {
+            val chunks = extractChunkCount(contentPreview)
+            "[Firebase Multi-Chunk Binary • $chunks chunks] "
+        } else {
+            ""
+        }
         val bytes = decodeRawBytesFromEnvelope(contentPreview)
-        val driveId = extractDriveFileId(contentPreview)
-        val drivePrefix = if (driveId.isNotBlank()) "[Google Drive ID: $driveId] " else ""
-        if (bytes.isEmpty()) return "${drivePrefix}[Empty file • 0 bytes]"
+        if (bytes.isEmpty()) return "${chunkedPrefix}[Empty file • 0 bytes]"
         val isText = bytes.take(256).none { it == 0.toByte() }
         return if (isText) {
-            drivePrefix + String(bytes, 0, minOf(bytes.size, 500), Charsets.UTF_8)
+            chunkedPrefix + String(bytes, 0, minOf(bytes.size, 500), Charsets.UTF_8)
         } else {
-            "${drivePrefix}[Binary Data / Game Save • ${bytes.size} bytes]"
+            "${chunkedPrefix}[Binary Data / Game Save • ${bytes.size} bytes preview]"
         }
     }
 
@@ -954,6 +1001,8 @@ class WifiDirectAndFileEngine(private val context: Context) {
         const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         const val FOLDER_PAYLOAD_PREFIX = "DIR_ENTRY:"
         const val BINARY_PAYLOAD_PREFIX = "B64:"
-        const val MAX_INLINE_BINARY_BYTES = 520_000
+        const val CHUNKED_PAYLOAD_PREFIX = "CHUNKED_V1:"
+        const val MAX_INLINE_BINARY_BYTES = 450_000
+        const val MAX_TOTAL_SYNC_FILE_BYTES = 25 * 1024 * 1024
     }
 }

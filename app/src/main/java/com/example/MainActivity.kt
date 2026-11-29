@@ -81,7 +81,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.data.GoogleDriveClient
 import com.example.data.LocalSyncDatabase
 import com.example.data.SyncCloudRepository
 import com.example.data.WifiDirectAndFileEngine
@@ -250,12 +249,10 @@ fun SageSaveSyncAuthenticatedShell(
                 val cloudRepo = SyncCloudRepository(firestore)
                 val localDb = LocalSyncDatabase.getInstance(app)
                 val fileEngine = WifiDirectAndFileEngine(app)
-                val googleDriveClient = GoogleDriveClient(app)
                 SyncViewModel(
                     cloudRepository = cloudRepo,
                     localDao = localDb.localSyncDao(),
                     fileEngine = fileEngine,
-                    googleDriveClient = googleDriveClient,
                     currentUserId = currentUserId
                 )
             }
@@ -284,7 +281,6 @@ fun SageSaveSyncAuthenticatedShell(
     val wifiState by viewModel.wifiState.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
     val bannerNotice by viewModel.bannerNotice.collectAsStateWithLifecycle()
-    val driveStatus by viewModel.driveStatus.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val selectedLogLevelFilter by viewModel.selectedLogLevelFilter.collectAsStateWithLifecycle()
     val selectedTransportFilter by viewModel.selectedTransportFilter.collectAsStateWithLifecycle()
@@ -515,18 +511,11 @@ fun SageSaveSyncAuthenticatedShell(
                                 syncPairsState = syncPairsState,
                                 devicesState = devicesState,
                                 transferProgress = transferProgress,
-                                driveStatus = driveStatus,
                                 hasAllFilesAccess = hasAllFilesAccess,
                                 currentDeviceName = viewModel.currentDeviceName,
                                 fileEngine = viewModel.fileEngine,
                                 onRequestAllFilesAccess = {
                                     launchManageAllFilesSettings(context)
-                                },
-                                onConnectGoogleDrive = {
-                                    viewModel.authorizeGoogleDrive(context)
-                                },
-                                onGoogleDriveConsentGranted = {
-                                    viewModel.onGoogleDriveConsentResult(context)
                                 },
                                 onSyncAllNow = { viewModel.syncAllPairsNow() },
                                 onSyncSinglePair = { pair -> viewModel.syncSinglePairNow(pair) },

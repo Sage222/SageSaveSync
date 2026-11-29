@@ -1,14 +1,11 @@
 package com.example.ui
 
-import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CloudSyncFile
 import com.example.data.CloudSyncLog
 import com.example.data.ConflictPolicy
-import com.example.data.GoogleDriveClient
-import com.example.data.GoogleDriveStatus
 import com.example.data.LocalSyncDao
 import com.example.data.LocalSyncLogEntity
 import com.example.data.LocalWatchedFileEntity
@@ -55,7 +52,6 @@ class SyncViewModel(
     private val cloudRepository: SyncCloudRepository,
     private val localDao: LocalSyncDao,
     val fileEngine: WifiDirectAndFileEngine,
-    private val googleDriveClient: GoogleDriveClient,
     private val currentUserId: String
 ) : ViewModel() {
 
@@ -63,7 +59,6 @@ class SyncViewModel(
     val currentDeviceName: String = fileEngine.currentDeviceName
 
     val wifiState: StateFlow<WifiDirectState> = fileEngine.wifiState
-    val driveStatus: StateFlow<GoogleDriveStatus> = googleDriveClient.driveStatus
 
     private val _hasAllFilesAccess = MutableStateFlow(fileEngine.hasAllFilesAccessPermission())
     val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
@@ -189,7 +184,7 @@ class SyncViewModel(
 
     init {
         fileEngine.initializeWifiDirect()
-        bootstrapDeviceAndGoogleDrive()
+        bootstrapDeviceRegistration()
         observeIncomingCloudChangesAndAutoMaterialize()
     }
 
@@ -203,22 +198,7 @@ class SyncViewModel(
         }
     }
 
-    fun authorizeGoogleDrive(activityContext: Context) {
-        viewModelScope.launch {
-            val res = googleDriveClient.authorizeGoogleDrive(activityContext)
-            res.onSuccess {
-                _bannerNotice.value = "Connected to Google Drive (/SageSaveSync)"
-                syncAllPairsNow()
-            }
-        }
-    }
-
-    fun onGoogleDriveConsentResult(activityContext: Context) {
-        googleDriveClient.onConsentGrantedRefresh()
-        authorizeGoogleDrive(activityContext)
-    }
-
-    private fun bootstrapDeviceAndGoogleDrive() {
+    private fun bootstrapDeviceRegistration() {
         viewModelScope.launch {
             cloudRepository.registerOrHeartbeatDevice(
                 deviceId = currentDeviceId,
@@ -229,8 +209,6 @@ class SyncViewModel(
                 online = true,
                 syncedFilesCount = 0L
             )
-            // Attempt silent Google Drive authorization on startup
-            googleDriveClient.authorizeGoogleDrive()
         }
     }
 
@@ -337,10 +315,10 @@ class SyncViewModel(
                     transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
                     action = "FOLDER_PAIR_ADDED",
                     fileName = canonicalPath,
-                    details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) using Google Drive & ${conflictPolicy.label}.",
+                    details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) using Firebase Multi-Chunk Cloud & ${conflictPolicy.label}.",
                     bytesTransferred = 0L
                 )
-                _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with Google Drive..."
+                _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with Firebase Cloud..."
                 val createdPair = SyncPair(
                     id = createdId,
                     userId = currentUserId,
@@ -456,8 +434,8 @@ class SyncViewModel(
     }
 
     /**
-     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine with Google Drive Backend
-     * and Exact Canonical Path Materialization (/storage/emulated/0/...).
+     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine with Pure Firebase
+     * Multi-Chunk Binary Storage and Exact Canonical Path Materialization (/storage/emulated/0/...).
      */
     private suspend fun executeSyncForPair(pair: SyncPair) = syncMutex.withLock {
         val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
@@ -477,7 +455,7 @@ class SyncViewModel(
         _transferProgress.value = ActiveTransferProgress(
             isSyncing = true,
             currentPairName = pair.name,
-            currentFileName = "Scanning $canonicalPath & Google Drive...",
+            currentFileName = "Scanning $canonicalPath & Firebase Cloud...",
             processedFiles = 0,
             totalFiles = 1,
             statusMessage = "Syncing '${pair.name}' ($canonicalPath)..."
@@ -517,22 +495,13 @@ class SyncViewModel(
             )
 
             when {
-                // Case 1: Present locally on this device, not yet in remote index -> Upload to Google Drive + Cloud Index
+                // Case 1: Present locally on this device, not yet in remote index -> Upload to Firebase Cloud (inline or multi-chunk)
                 localFile != null && remoteFile == null -> {
                     if (direction != SyncDirection.DOWNLOAD_ONLY) {
-                        val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
-                        cloudRepository.upsertCloudFile(
-                            existingFileId = null,
+                        val chunkCount = uploadLocalItemToFirebaseCloud(
                             pairId = pair.id,
-                            relativePath = localFile.relativePath,
-                            fileName = localFile.fileName,
-                            mimeType = localFile.mimeType,
-                            sizeBytes = localFile.sizeBytes,
-                            lastModifiedEpochMs = localFile.lastModifiedEpochMs,
-                            sha256Hash = localFile.sha256Hash,
-                            sourceDeviceId = currentDeviceId,
-                            sourceDeviceName = currentDeviceName,
-                            contentPreview = payloadEnvelope,
+                            existingFileId = null,
+                            localItem = localFile,
                             version = 1L
                         )
                         lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
@@ -544,22 +513,22 @@ class SyncViewModel(
                             pairName = pair.name,
                             level = "SUCCESS",
                             transport = transportLabel,
-                            action = if (localFile.isDirectory) "FOLDER_CREATED_IN_DRIVE" else "UPLOADED_TO_DRIVE",
+                            action = if (localFile.isDirectory) "SUBFOLDER_INDEXED_CLOUD" else "UPLOADED_TO_FIREBASE_CLOUD",
                             fileName = localFile.relativePath,
                             details = if (localFile.isDirectory) {
-                                "Synced subfolder '$canonicalPath/${localFile.relativePath}' to Google Drive (/SageSaveSync/${pair.name}/${localFile.relativePath})."
+                                "Synced subfolder '$canonicalPath/${localFile.relativePath}' to Firebase Cloud."
                             } else {
-                                "Uploaded '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}, SHA-256: ${localFile.sha256Hash.take(12)}…, modified ${formatEpochMs(localFile.lastModifiedEpochMs)}) to Google Drive."
+                                "Uploaded '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}, $chunkCount chunk(s), SHA-256: ${localFile.sha256Hash.take(12)}…, modified ${formatEpochMs(localFile.lastModifiedEpochMs)}) to Firebase Cloud."
                             },
                             bytesTransferred = localFile.sizeBytes
                         )
                     }
                 }
 
-                // Case 2: Present remotely in Google Drive/Cloud, missing locally on THIS device -> Download & create at exact same path!
+                // Case 2: Present remotely in Firebase Cloud, missing locally on THIS device -> Download & create at exact same path!
                 localFile == null && remoteFile != null -> {
                     if (direction != SyncDirection.UPLOAD_ONLY) {
-                        val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                        val rawBytes = downloadRemoteBytesFromFirebaseCloud(remoteFile)
                         val written = fileEngine.writeLocalFileOrDirectory(
                             pairLocalUriOrPath = canonicalPath,
                             relativePath = remoteFile.relativePath,
@@ -579,12 +548,12 @@ class SyncViewModel(
                                 pairName = pair.name,
                                 level = "SUCCESS",
                                 transport = transportLabel,
-                                action = if (isDir) "SUBFOLDER_CREATED_LOCALLY" else "DOWNLOADED_FROM_DRIVE",
+                                action = if (isDir) "SUBFOLDER_CREATED_LOCALLY" else "DOWNLOADED_FROM_FIREBASE_CLOUD",
                                 fileName = remoteFile.relativePath,
                                 details = if (isDir) {
                                     "Created subfolder '${written.localUriOrPath}' on $currentDeviceName to mirror ${remoteFile.sourceDeviceName}."
                                 } else {
-                                    "Downloaded '${written.localUriOrPath}' (${formatBytes(rawBytes.size.toLong())}, SHA-256: ${remoteFile.sha256Hash.take(12)}…) from Google Drive (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
+                                    "Downloaded '${written.localUriOrPath}' (${formatBytes(rawBytes.size.toLong())}, SHA-256: ${remoteFile.sha256Hash.take(12)}…) from Firebase Cloud (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
                                 },
                                 bytesTransferred = rawBytes.size.toLong()
                             )
@@ -602,21 +571,12 @@ class SyncViewModel(
                         when (policy) {
                             ConflictPolicy.KEEP_MOST_RECENT -> {
                                 if (localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs) {
-                                    // Local file is more recent -> Local wins, push to Google Drive
+                                    // Local file is more recent -> Local wins, push to Firebase Cloud
                                     val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
-                                    val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
-                                    cloudRepository.upsertCloudFile(
-                                        existingFileId = remoteFile.id,
+                                    val chunkCount = uploadLocalItemToFirebaseCloud(
                                         pairId = pair.id,
-                                        relativePath = localFile.relativePath,
-                                        fileName = localFile.fileName,
-                                        mimeType = localFile.mimeType,
-                                        sizeBytes = localFile.sizeBytes,
-                                        lastModifiedEpochMs = localFile.lastModifiedEpochMs,
-                                        sha256Hash = localFile.sha256Hash,
-                                        sourceDeviceId = currentDeviceId,
-                                        sourceDeviceName = currentDeviceName,
-                                        contentPreview = payloadEnvelope,
+                                        existingFileId = remoteFile.id,
+                                        localItem = localFile,
                                         version = remoteFile.version + 1L
                                     )
                                     lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
@@ -631,13 +591,13 @@ class SyncViewModel(
                                         transport = transportLabel,
                                         action = "KEEP_MOST_RECENT_LOCAL_WIN",
                                         fileName = localFile.relativePath,
-                                        details = "KEEP MOST RECENT: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) replaced older Google Drive revision from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}).",
+                                        details = "KEEP MOST RECENT: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer, $chunkCount chunk(s)) replaced older Firebase Cloud revision from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}).",
                                         bytesTransferred = localFile.sizeBytes
                                     )
                                 } else {
-                                    // Remote file in Google Drive is more recent -> Remote wins, overwrite local path
+                                    // Remote file in Firebase Cloud is more recent -> Remote wins, overwrite local path
                                     val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                                    val rawBytes = downloadRemoteBytesFromFirebaseCloud(remoteFile)
                                     val updatedLocal = fileEngine.writeLocalFileOrDirectory(
                                         pairLocalUriOrPath = canonicalPath,
                                         relativePath = remoteFile.relativePath,
@@ -660,26 +620,17 @@ class SyncViewModel(
                                         transport = transportLabel,
                                         action = "KEEP_MOST_RECENT_REMOTE_WIN",
                                         fileName = remoteFile.relativePath,
-                                        details = "KEEP MOST RECENT: Newer Google Drive file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
+                                        details = "KEEP MOST RECENT: Newer Firebase Cloud file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
                                         bytesTransferred = rawBytes.size.toLong()
                                     )
                                 }
                             }
 
                             ConflictPolicy.SOURCE_WINS -> {
-                                val payloadEnvelope = uploadLocalItemToDriveAndBuildEnvelope(pair.name, localFile)
-                                cloudRepository.upsertCloudFile(
-                                    existingFileId = remoteFile.id,
+                                uploadLocalItemToFirebaseCloud(
                                     pairId = pair.id,
-                                    relativePath = localFile.relativePath,
-                                    fileName = localFile.fileName,
-                                    mimeType = localFile.mimeType,
-                                    sizeBytes = localFile.sizeBytes,
-                                    lastModifiedEpochMs = localFile.lastModifiedEpochMs,
-                                    sha256Hash = localFile.sha256Hash,
-                                    sourceDeviceId = currentDeviceId,
-                                    sourceDeviceName = currentDeviceName,
-                                    contentPreview = payloadEnvelope,
+                                    existingFileId = remoteFile.id,
+                                    localItem = localFile,
                                     version = remoteFile.version + 1L
                                 )
                                 conflictWinsCount++
@@ -693,14 +644,14 @@ class SyncViewModel(
                                     transport = transportLabel,
                                     action = "SOURCE_WINS_OVERWRITE",
                                     fileName = localFile.relativePath,
-                                    details = "Local-Wins policy pushed '$canonicalPath/${localFile.relativePath}' to Google Drive over remote version from ${remoteFile.sourceDeviceName}.",
+                                    details = "Local-Wins policy pushed '$canonicalPath/${localFile.relativePath}' to Firebase Cloud over remote version from ${remoteFile.sourceDeviceName}.",
                                     bytesTransferred = localFile.sizeBytes
                                 )
                             }
 
                             ConflictPolicy.KEEP_BOTH -> {
                                 val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "bak")}"
-                                val rawBytes = downloadRemoteBytesFromDriveOrEnvelope(remoteFile)
+                                val rawBytes = downloadRemoteBytesFromFirebaseCloud(remoteFile)
                                 fileEngine.writeLocalFileOrDirectory(
                                     pairLocalUriOrPath = canonicalPath,
                                     relativePath = conflictCopyName,
@@ -770,25 +721,65 @@ class SyncViewModel(
         }
     }
 
-    private suspend fun uploadLocalItemToDriveAndBuildEnvelope(
-        pairFolderName: String,
-        localItem: ScannedFileItem
-    ): String {
+    /**
+     * Uploads a local file or directory to Firebase Cloud:
+     * - Directories are stored as `DIR_ENTRY:<relativePath>`
+     * - Files <= 450 KB are stored inline in `cloud_files` as Base64
+     * - Files > 450 KB (multi-megabyte game saves) are split into 450 KB chunks in `file_chunks`
+     *   first, then indexed in `cloud_files` with `CHUNKED_V1:<totalChunks>|<preview>`
+     */
+    private suspend fun uploadLocalItemToFirebaseCloud(
+        pairId: String,
+        existingFileId: String?,
+        localItem: ScannedFileItem,
+        version: Long
+    ): Int {
+        val targetDocId = existingFileId ?: "${pairId}_${localItem.relativePath}"
+        val payloadEnvelope: String
+        val chunkCount: Int
+
         if (localItem.isDirectory) {
-            googleDriveClient.ensureDriveFolderHierarchy(pairFolderName, localItem.relativePath)
-            return "${WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX}${localItem.relativePath}"
+            payloadEnvelope = "${WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX}${localItem.relativePath}"
+            chunkCount = 1
+        } else if (localItem.rawBytes.size > WifiDirectAndFileEngine.MAX_INLINE_BINARY_BYTES) {
+            val base64Chunks = fileEngine.splitBytesIntoBase64Chunks(localItem.rawBytes)
+            chunkCount = base64Chunks.size
+            cloudRepository.uploadFileChunks(
+                fileDocId = targetDocId,
+                pairId = pairId,
+                sha256Hash = localItem.sha256Hash,
+                base64Chunks = base64Chunks
+            )
+            payloadEnvelope = fileEngine.encodePayloadEnvelope(localItem.rawBytes)
+        } else {
+            payloadEnvelope = fileEngine.encodePayloadEnvelope(localItem.rawBytes)
+            chunkCount = 1
         }
-        val driveFileId = googleDriveClient.uploadBinaryFileToDrive(
-            pairFolderName = pairFolderName,
+
+        cloudRepository.upsertCloudFile(
+            existingFileId = existingFileId,
+            pairId = pairId,
             relativePath = localItem.relativePath,
             fileName = localItem.fileName,
             mimeType = localItem.mimeType,
-            rawBytes = localItem.rawBytes
-        ).getOrDefault("")
-        return fileEngine.encodePayloadEnvelope(driveFileId = driveFileId, bytes = localItem.rawBytes)
+            sizeBytes = localItem.sizeBytes,
+            lastModifiedEpochMs = localItem.lastModifiedEpochMs,
+            sha256Hash = localItem.sha256Hash,
+            sourceDeviceId = currentDeviceId,
+            sourceDeviceName = currentDeviceName,
+            contentPreview = payloadEnvelope,
+            version = version
+        )
+        return chunkCount
     }
 
-    private suspend fun downloadRemoteBytesFromDriveOrEnvelope(
+    /**
+     * Downloads raw binary bytes for a remote file from Firebase Cloud:
+     * - If `CHUNKED_V1:<totalChunks>|...`, fetches all ordered chunks from `/users/{userId}/file_chunks`
+     *   and reassembles the full multi-megabyte binary file.
+     * - Otherwise decodes the inline Base64 payload directly.
+     */
+    private suspend fun downloadRemoteBytesFromFirebaseCloud(
         remoteFile: CloudSyncFile
     ): ByteArray {
         if (remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
@@ -796,11 +787,16 @@ class SyncViewModel(
         ) {
             return ByteArray(0)
         }
-        val driveFileId = fileEngine.extractDriveFileId(remoteFile.contentPreview)
-        if (driveFileId.isNotBlank()) {
-            val driveBytes = googleDriveClient.downloadBinaryFileFromDrive(driveFileId).getOrNull()
-            if (driveBytes != null && driveBytes.isNotEmpty()) {
-                return driveBytes
+        if (fileEngine.isChunkedEnvelope(remoteFile.contentPreview)) {
+            val totalChunks = fileEngine.extractChunkCount(remoteFile.contentPreview)
+            if (totalChunks > 0) {
+                val downloadedChunks = cloudRepository.downloadFileChunks(
+                    fileDocId = remoteFile.id,
+                    totalChunks = totalChunks
+                ).getOrNull()
+                if (!downloadedChunks.isNullOrEmpty()) {
+                    return fileEngine.reassembleBase64Chunks(downloadedChunks)
+                }
             }
         }
         return fileEngine.decodeRawBytesFromEnvelope(remoteFile.contentPreview)
@@ -818,7 +814,7 @@ class SyncViewModel(
             val nowMs = System.currentTimeMillis()
             val bytes = newContent.toByteArray(Charsets.UTF_8)
             val sha = fileEngine.computeSha256(bytes)
-            val envelope = fileEngine.encodePayloadEnvelope(driveFileId = "", bytes = bytes)
+            val envelope = fileEngine.encodePayloadEnvelope(bytes = bytes)
 
             when (simulateOrigin) {
                 "LOCAL_NOW" -> {
@@ -1050,7 +1046,7 @@ class SyncViewModel(
         val cloudLogs = (cloudLogsState.value as? UiState.Success)?.data.orEmpty()
         val sb = StringBuilder()
         sb.appendLine("======================================================================")
-        sb.appendLine("SAGESAVESYNC MULTI-DEVICE SYNCHRONIZATION & GOOGLE DRIVE AUDIT LOG")
+        sb.appendLine("SAGESAVESYNC MULTI-DEVICE SYNCHRONIZATION & FIREBASE CLOUD AUDIT LOG")
         sb.appendLine("Generated by: $currentDeviceName ($currentDeviceId)")
         sb.appendLine("Export Timestamp: ${formatEpochMs(System.currentTimeMillis())}")
         sb.appendLine("Local Entries: ${localLogs.size} | Cloud Fleet Entries: ${cloudLogs.size}")

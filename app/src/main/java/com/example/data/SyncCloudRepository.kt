@@ -277,7 +277,7 @@ class SyncCloudRepository(
             val safeHash = sha256Hash.trim().take(128).ifBlank { "0000" }
             val safeDevId = sourceDeviceId.trim().take(128).ifBlank { "device_default" }
             val safeDevName = sourceDeviceName.trim().take(100).ifBlank { "Android Device" }
-            val safePreview = contentPreview.take(65536)
+            val safePreview = contentPreview.take(700_000)
 
             val snap = docRef.get().await()
             if (snap.exists()) {
@@ -320,6 +320,98 @@ class SyncCloudRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadFileChunks(
+        fileDocId: String,
+        pairId: String,
+        sha256Hash: String,
+        base64Chunks: List<String>
+    ): Result<Int> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/file_chunks"
+        return try {
+            val uid = requireUserId()
+            val safeFileDocId = sanitizeDocId(fileDocId).take(100)
+            val safePairId = sanitizeDocId(pairId)
+            val safeHash = sha256Hash.trim().take(128).ifBlank { "0000" }
+            val totalChunks = base64Chunks.size.coerceIn(1, 500)
+
+            for ((index, chunkBase64) in base64Chunks.take(500).withIndex()) {
+                val chunkDocId = sanitizeDocId("${safeFileDocId}_c_${index}")
+                val docRef = db.collection("users").document(uid)
+                    .collection("file_chunks").document(chunkDocId)
+                docPath = docRef.path
+
+                val safeB64 = chunkBase64.take(700_000)
+                val snap = docRef.get().await()
+                if (snap.exists()) {
+                    docRef.update(
+                        mapOf(
+                            "fileDocId" to safeFileDocId,
+                            "pairId" to safePairId,
+                            "chunkIndex" to index,
+                            "totalChunks" to totalChunks,
+                            "base64Data" to safeB64,
+                            "sha256Hash" to safeHash,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } else {
+                    docRef.set(
+                        mapOf(
+                            "userId" to uid,
+                            "fileDocId" to safeFileDocId,
+                            "pairId" to safePairId,
+                            "chunkIndex" to index,
+                            "totalChunks" to totalChunks,
+                            "base64Data" to safeB64,
+                            "sha256Hash" to safeHash,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+            Result.success(totalChunks)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun downloadFileChunks(
+        fileDocId: String,
+        totalChunks: Int
+    ): Result<List<String>> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/file_chunks"
+        return try {
+            val uid = requireUserId()
+            val safeFileDocId = sanitizeDocId(fileDocId).take(100)
+            val count = totalChunks.coerceIn(1, 500)
+            val resultChunks = mutableListOf<String>()
+
+            for (index in 0 until count) {
+                val chunkDocId = sanitizeDocId("${safeFileDocId}_c_${index}")
+                val docRef = db.collection("users").document(uid)
+                    .collection("file_chunks").document(chunkDocId)
+                docPath = docRef.path
+
+                val snap = docRef.get().await()
+                val b64 = snap.getString("base64Data")
+                    ?: return Result.failure(
+                        IllegalStateException("Missing chunk $index/$count for $safeFileDocId")
+                    )
+                resultChunks.add(b64)
+            }
+            Result.success(resultChunks)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
             Result.failure(e)
         }
     }

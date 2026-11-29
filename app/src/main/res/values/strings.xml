@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">SageSaveSync</string>
     <string name="auth_title">SageSaveSync</string>
-    <string name="auth_subtitle">Sync game saves, app data folders, and files across your Android devices using the exact same storage path via Google Drive &amp; Wi-Fi Direct.</string>
+    <string name="auth_subtitle">Sync game saves, app data folders, and files across your Android devices using the exact same storage path via Firebase Cloud &amp; Wi-Fi Direct.</string>
     <string name="sign_in_google">Sign in with Google</string>
     <string name="tab_dashboard">Folders</string>
     <string name="tab_files">Files</string>

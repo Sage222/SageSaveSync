@@ -60,6 +60,18 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidFileChunk(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.fileDocId is string && data.fileDocId.size() >= 1 && data.fileDocId.size() <= 128 &&
+             data.pairId is string && data.pairId.size() >= 1 && data.pairId.size() <= 128 &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 500 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 500 &&
+             data.base64Data is string && data.base64Data.size() >= 1 && data.base64Data.size() <= 750000 &&
+             data.sha256Hash is string && data.sha256Hash.size() >= 1 && data.sha256Hash.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidCloudSyncLog(data, userId) {
       return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
              data.pairId is string && data.pairId.size() <= 128 &&
@@ -155,6 +167,39 @@ service cloud.firestore {
                        ]);
 
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+    }
+
+    match /users/{userId}/file_chunks/{chunkId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(chunkId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(chunkId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'fileDocId', 'pairId', 'chunkIndex',
+                         'totalChunks', 'base64Data', 'sha256Hash',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'fileDocId', 'pairId', 'chunkIndex',
+                         'totalChunks', 'base64Data', 'sha256Hash',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidFileChunk(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(chunkId) &&
+                       isValidFileChunk(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'fileDocId', 'pairId', 'chunkIndex',
+                         'totalChunks', 'base64Data', 'sha256Hash', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(chunkId);
     }
 
     match /users/{userId}/sync_logs/{logId} {

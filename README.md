@@ -1,6 +1,6 @@
 # SageSaveSync — Multi-Device Game Save & App Folder Synchronizer
 
-**SageSaveSync** is a multi-device Android file and folder synchronization APK built with a clean **Google Drive Dark Theme** (`#131314` / `#1E1F20`). It is designed to keep game save folders, app data directories, and user folders synchronized at the **exact same storage path** (`/storage/emulated/0/<folder>`) across multiple Android devices using **Google Drive (`/SageSaveSync`) + Cloud Metadata Index** and **Wi-Fi Direct / Local TCP P2P**.
+**SageSaveSync** is a multi-device Android file and folder synchronization APK built with a clean **Google Drive Dark Theme** (`#131314` / `#1E1F20`). It keeps game save folders, app data directories, and user folders synchronized at the **exact same storage path** (`/storage/emulated/0/<folder>`) across multiple Android devices using **Firebase Multi-Chunk Binary Cloud Storage** (with standard Google Sign-In—no Google Drive OAuth verification needed) and **Wi-Fi Direct / Local TCP P2P**.
 
 ---
 
@@ -21,9 +21,9 @@ Install the pre-compiled Android APK directly onto each of your Android devices:
 2. **Identical Cross-Device Storage Path (`/storage/emulated/0/<folder>`):**
    - Whether you pick a folder using the Android folder picker (e.g., a folder named `spice`) or choose it from the built-in `/storage/emulated/0` directory browser, SageSaveSync normalizes it to its canonical filesystem path: `/storage/emulated/0/spice`.
    - When Device 2 signs in with the same Google account, it automatically creates `/storage/emulated/0/spice`, recreates all nested subfolders (even empty ones), and downloads every file into `/storage/emulated/0/spice/...`.
-3. **Google Drive Backend (`/SageSaveSync` Folder in Your Drive):**
-   - Connect your Google Drive with 1 tap using the **Google Drive Backend** bar on the main screen (`drive.file` scope).
-   - SageSaveSync creates a `/SageSaveSync/<PairName>/` folder hierarchy directly inside your own Google Drive and uploads binary files and subfolders there, while also maintaining an encrypted/Base64 cloud mirror envelope so files under 500 KB transfer immediately even before Drive OAuth consent is completed.
+3. **Firebase Multi-Chunk Binary Cloud Storage (No Google Drive OAuth Verification Required):**
+   - Uses your existing Google Sign-In session directly with Firebase Firestore.
+   - Files up to **450 KB** transfer inline in a single document (`cloud_files`), while larger multi-megabyte game saves (> 450 KB, up to 25 MB per file) are automatically split into ordered 450 KB Base64 binary chunks in `/users/{userId}/file_chunks` and reassembled on the target device.
 4. **Keep-Most-Recent Conflict Resolution (`KEEP_MOST_RECENT`):**
    - Compares last-modified timestamps (`lastModifiedEpochMs`) and SHA-256 content hashes (`sha256Hash`) across devices so the newest game save or file always wins.
    - Also supports **Keep Both (Timestamped Copy)** and **Source Always Wins**.

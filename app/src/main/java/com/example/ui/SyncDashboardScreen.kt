@@ -3,7 +3,6 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -78,7 +77,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.CloudSyncFile
 import com.example.data.ConflictPolicy
-import com.example.data.GoogleDriveStatus
 import com.example.data.LocalWatchedFileEntity
 import com.example.data.SyncDevice
 import com.example.data.SyncDirection
@@ -95,13 +93,10 @@ fun SyncPairsDashboardTab(
     syncPairsState: UiState<List<SyncPair>>,
     devicesState: UiState<List<SyncDevice>>,
     transferProgress: ActiveTransferProgress,
-    driveStatus: GoogleDriveStatus,
     hasAllFilesAccess: Boolean,
     fileEngine: WifiDirectAndFileEngine,
     currentDeviceName: String,
     onRequestAllFilesAccess: () -> Unit,
-    onConnectGoogleDrive: () -> Unit,
-    onGoogleDriveConsentGranted: () -> Unit,
     onSyncAllNow: () -> Unit,
     onSyncSinglePair: (SyncPair) -> Unit,
     onCreateSyncPair: (
@@ -119,12 +114,6 @@ fun SyncPairsDashboardTab(
     onOpenPairInExplorer: (SyncPair) -> Unit
 ) {
     var showAddPairDialog by remember { mutableStateOf(false) }
-
-    val driveConsentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) {
-        onGoogleDriveConsentGranted()
-    }
 
     val pairs = (syncPairsState as? UiState.Success)?.data.orEmpty()
     val devices = (devicesState as? UiState.Success)?.data.orEmpty()
@@ -216,40 +205,22 @@ fun SyncPairsDashboardTab(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CloudQueue,
-                                contentDescription = "Google Drive Status",
-                                tint = MaterialTheme.colorScheme.primary,
+                                imageVector = Icons.Default.CloudDone,
+                                contentDescription = "Firebase Cloud Sync Active",
+                                tint = EmeraldSync,
                                 modifier = Modifier.size(24.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Google Drive Backend (/SageSaveSync)",
+                                    text = "Firebase Multi-Chunk Binary Cloud Sync",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = driveStatus.statusText,
+                                    text = "Connected via Google Sign-In • Automatic multi-MB chunking & real-time folder download active",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
-                        }
-
-                        if (driveStatus.pendingConsentIntent != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    val req = IntentSenderRequest.Builder(
-                                        driveStatus.pendingConsentIntent.intentSender
-                                    ).build()
-                                    driveConsentLauncher.launch(req)
-                                },
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text("Grant Drive")
-                            }
-                        } else if (!driveStatus.isConnected) {
-                            TextButton(onClick = onConnectGoogleDrive) {
-                                Text("Connect Drive")
                             }
                         }
                     }
@@ -570,7 +541,7 @@ private fun SyncPairCard(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Google Drive: /SageSaveSync/${pair.name} • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
+                            text = "Firebase Cloud • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (existsLocally) EmeraldSync else AmberConflict
                         )

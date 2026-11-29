@@ -370,7 +370,7 @@ fun AuthScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Google Drive & Local Path Synchronizer",
+                                    text = "Firebase Multi-Chunk Cloud & Path Synchronizer",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -458,8 +458,8 @@ fun AuthScreen(
                         )
                         AuthFeatureRow(
                             icon = Icons.Default.WifiTethering,
-                            title = "Google Drive + Wi-Fi Direct",
-                            subtitle = "Syncs folders through your Google Drive (/SageSaveSync) and supports local Wi-Fi Direct P2P transfers."
+                            title = "Firebase Multi-Chunk Cloud + Wi-Fi Direct",
+                            subtitle = "Automatically chunks multi-megabyte game saves in Firebase Cloud and supports local Wi-Fi Direct P2P transfers."
                         )
 
                         if (errorMessage != null) {

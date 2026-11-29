@@ -268,4 +268,35 @@ test("Authenticated owner: CloudSyncLog and SyncDevice create and list succeed, 
       .doc("log_1")
       .delete()
   );
+
+  // Multi-chunk binary file storage in /users/{userId}/file_chunks/{chunkId}
+  const chunkRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("file_chunks")
+    .doc("file_notes_1_chunk_0");
+
+  await assertSucceeds(
+    chunkRef.set({
+      userId: ALICE_UID,
+      fileDocId: "file_notes_1",
+      pairId: "pair_1",
+      chunkIndex: 0,
+      totalChunks: 2,
+      base64Data: "U2FnZVNhdmVTeW5jQmluYXJ5Q2h1bmsw",
+      sha256Hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  await assertSucceeds(chunkRef.get());
+  await assertFails(
+    bobDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("file_chunks")
+      .doc("file_notes_1_chunk_0")
+      .get()
+  );
 });
