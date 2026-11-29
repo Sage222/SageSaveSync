@@ -17,3 +17,6 @@ local.properties
 .env
 debug.keystore
 *-debug.log
+!SyncPulse.apk
+!releases/
+!releases/*.apk
