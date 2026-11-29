@@ -1,66 +1,5 @@
 package com.example.data
 
-import android.util.Log
-import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
-import kotlinx.coroutines.CancellationException
-import org.json.JSONArray
-import org.json.JSONObject
-
-enum class OperationType(val value: String) {
-    CREATE("create"),
-    UPDATE("update"),
-    DELETE("delete"),
-    LIST("list"),
-    GET("get"),
-    WRITE("write"),
-}
-
-fun handleFirestoreError(
-    exception: Throwable,
-    operationType: OperationType,
-    path: String?
-): String {
-    val causes = generateSequence(exception) { it.cause }
-    val rootError = causes.firstOrNull { it is FirebaseFirestoreException }
-        ?: causes.firstOrNull { it !is CancellationException }
-        ?: exception
-
-    val auth = FirebaseAuth.getInstance()
-    val currentUser = auth.currentUser
-
-    val providerInfoList = currentUser?.providerData?.map { provider ->
-        JSONObject().apply {
-            put("providerId", provider.providerId)
-            put("email", provider.email)
-        }
-    } ?: emptyList()
-
-    val authInfoJson = JSONObject().apply {
-        put("userId", currentUser?.uid)
-        put("email", currentUser?.email)
-        put("emailVerified", currentUser?.isEmailVerified)
-        put("tenantId", currentUser?.tenantId)
-        put("providerInfo", JSONArray(providerInfoList))
-    }
-
-    val errorInfoJson = JSONObject().apply {
-        put("error", rootError.message ?: rootError.toString())
-        put("operationType", operationType.value)
-        put("path", path)
-        put("authInfo", authInfoJson)
-    }
-
-    val jsonString = errorInfoJson.toString()
-    Log.e("FirestoreError", "Firestore Error: $jsonString")
-    return jsonString
-}
-
 enum class ConflictPolicy(val label: String, val badgeText: String, val description: String) {
     KEEP_MOST_RECENT(
         label = "Keep Most Recent File",
@@ -70,7 +9,7 @@ enum class ConflictPolicy(val label: String, val badgeText: String, val descript
     SOURCE_WINS(
         label = "This Device Always Wins",
         badgeText = "Local Wins",
-        description = "Local files overwrite remote versions whenever hashes differ."
+        description = "Local files overwrite remote FileJump versions whenever hashes differ."
     ),
     KEEP_BOTH(
         label = "Keep Both (Rename Conflict Copy)",
@@ -85,8 +24,8 @@ enum class ConflictPolicy(val label: String, val badgeText: String, val descript
 }
 
 enum class SyncTargetType(val label: String) {
-    HYBRID("Cloud + Wi-Fi Direct"),
-    CLOUD("Cloud Sync Only"),
+    HYBRID("FileJump + Wi-Fi Direct"),
+    CLOUD("FileJump Cloud Only"),
     WIFI_DIRECT("Wi-Fi Direct P2P Only");
 
     companion object {
@@ -97,8 +36,8 @@ enum class SyncTargetType(val label: String) {
 
 enum class SyncDirection(val label: String) {
     TWO_WAY("Two-Way Sync"),
-    UPLOAD_ONLY("Push to Peers Only"),
-    DOWNLOAD_ONLY("Pull from Peers Only");
+    UPLOAD_ONLY("Upload to FileJump Only"),
+    DOWNLOAD_ONLY("Download from FileJump Only");
 
     companion object {
         fun fromRaw(raw: String?): SyncDirection =
@@ -106,11 +45,9 @@ enum class SyncDirection(val label: String) {
     }
 }
 
-@Keep
-@IgnoreExtraProperties
 data class SyncPair(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
+    val userId: String = "filejump_user",
     val name: String = "",
     val localUri: String = "",
     val targetType: String = "HYBRID",
@@ -122,15 +59,12 @@ data class SyncPair(
     val totalBytes: Long = 0L,
     val lastSyncStatus: String = "IDLE",
     val lastSyncedDeviceName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedEpochMs: Long = System.currentTimeMillis()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class CloudSyncFile(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
+    val userId: String = "filejump_user",
     val pairId: String = "",
     val relativePath: String = "",
     val fileName: String = "",
@@ -141,16 +75,13 @@ data class CloudSyncFile(
     val sourceDeviceId: String = "",
     val sourceDeviceName: String = "",
     val contentPreview: String = "",
-    val version: Long = 1L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val fileJumpId: String = "",
+    val version: Long = 1L
 )
 
-@Keep
-@IgnoreExtraProperties
 data class CloudSyncLog(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
+    val userId: String = "filejump_user",
     val pairId: String = "",
     val pairName: String = "",
     val level: String = "INFO",
@@ -160,35 +91,19 @@ data class CloudSyncLog(
     val details: String = "",
     val deviceName: String = "",
     val bytesTransferred: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val timestampEpochMs: Long = System.currentTimeMillis()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class SyncDevice(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
+    val userId: String = "filejump_user",
     val deviceName: String = "",
     val deviceModel: String = "",
-    val transportMode: String = "CLOUD_AND_P2P",
+    val transportMode: String = "FILEJUMP_AND_P2P",
     val ipAddress: String = "",
     val online: Boolean = true,
     val syncedFilesCount: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
-)
-
-@Keep
-@IgnoreExtraProperties
-data class UserCloudSettings(
-    @DocumentId val id: String = "",
-    val userId: String = "",
-    val fileJumpApiToken: String = "",
-    val rootFolderName: String = "SageSaveSync",
-    val syncTokenAcrossDevices: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedEpochMs: Long = System.currentTimeMillis()
 )
 
 sealed interface UiState<out T> {

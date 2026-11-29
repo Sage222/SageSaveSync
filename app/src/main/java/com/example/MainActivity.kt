@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.FolderOpen
@@ -56,11 +55,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,7 +70,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -84,9 +80,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.FileJumpClient
 import com.example.data.LocalSyncDatabase
-import com.example.data.SyncCloudRepository
 import com.example.data.WifiDirectAndFileEngine
-import com.example.ui.AuthScreen
 import com.example.ui.FileExplorerAndConflictLabTab
 import com.example.ui.FullAuditLogsTab
 import com.example.ui.SageSaveSyncSettingsDialog
@@ -94,12 +88,7 @@ import com.example.ui.SyncPairsDashboardTab
 import com.example.ui.SyncViewModel
 import com.example.ui.WifiDirectAndPeersTab
 import com.example.ui.launchManageAllFilesSettings
-import com.example.ui.signOut
 import com.example.ui.theme.MyApplicationTheme
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,7 +148,7 @@ fun AppContent() {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "SageSaveSync keeps game saves and app folders synchronized at the exact same storage path across all your Android devices (for example, /storage/emulated/0/spice).",
+                        text = "SageSaveSync keeps game saves and app folders synchronized at the exact same storage path across all your Android devices (for example, /storage/emulated/0/spice) using your FileJump storage (/SageSaveSync).",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
@@ -190,34 +179,7 @@ fun AppContent() {
         )
     }
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-        }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose {
-            Firebase.auth.removeAuthStateListener(listener)
-        }
-    }
-
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(
-            onAuthSuccess = {
-                currentUser = Firebase.auth.currentUser
-            }
-        )
-    } else {
-        val uid = user.uid
-        key(uid) {
-            SageSaveSyncAuthenticatedShell(
-                currentUserId = uid,
-                userEmail = user.email ?: user.displayName ?: "Authenticated Account"
-            )
-        }
-    }
+    SageSaveSyncShell()
 }
 
 private data class NavTabItem(
@@ -230,41 +192,28 @@ private data class NavTabItem(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SageSaveSyncAuthenticatedShell(
-    currentUserId: String,
-    userEmail: String
-) {
+fun SageSaveSyncShell() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
 
-    // Instantiate ViewModel keyed by currentUserId and configured with R.string.firestore_database_id
     val viewModel: SyncViewModel = viewModel(
-        key = currentUserId,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val firestore = FirebaseFirestore.getInstance(databaseId)
-                val cloudRepo = SyncCloudRepository(firestore)
                 val localDb = LocalSyncDatabase.getInstance(app)
                 val fileEngine = WifiDirectAndFileEngine(app)
                 val fileJumpClient = FileJumpClient(app)
                 SyncViewModel(
-                    cloudRepository = cloudRepo,
                     localDao = localDb.localSyncDao(),
                     fileEngine = fileEngine,
-                    fileJumpClient = fileJumpClient,
-                    currentUserId = currentUserId
+                    fileJumpClient = fileJumpClient
                 )
             }
         }
     )
 
-    // Refresh MANAGE_EXTERNAL_STORAGE permission status when returning to app
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -314,7 +263,6 @@ fun SageSaveSyncAuthenticatedShell(
         )
     }
 
-    // Mandatory BackHandler on non-home tabs per navigation guidelines
     BackHandler(enabled = selectedTabIndex != 0) {
         selectedTabIndex = 0
     }
@@ -382,7 +330,7 @@ fun SageSaveSyncAuthenticatedShell(
                                     style = MaterialTheme.typography.titleLarge
                                 )
                                 Text(
-                                    text = "${viewModel.currentDeviceName} • $userEmail",
+                                    text = "${viewModel.currentDeviceName} • FileJump /${FileJumpClient.ROOT_FOLDER_NAME}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -426,21 +374,6 @@ fun SageSaveSyncAuthenticatedShell(
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                signOut(
-                                    credentialManager = credentialManager,
-                                    scope = scope
-                                )
-                            },
-                            modifier = Modifier.testTag("topbar_sign_out_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Logout,
-                                contentDescription = "Sign Out",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     },
@@ -508,7 +441,6 @@ fun SageSaveSyncAuthenticatedShell(
                 }
 
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Dismissible Status Notification Banner
                     AnimatedVisibility(visible = bannerNotice != null) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer,

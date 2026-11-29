@@ -1,6 +1,17 @@
 package com.example.ui
 
-import android.util.Log
+import android.os.Build
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CloudSyncFile
@@ -12,7 +23,6 @@ import com.example.data.LocalSyncDao
 import com.example.data.LocalSyncLogEntity
 import com.example.data.LocalWatchedFileEntity
 import com.example.data.ScannedFileItem
-import com.example.data.SyncCloudRepository
 import com.example.data.SyncDevice
 import com.example.data.SyncDirection
 import com.example.data.SyncPair
@@ -21,20 +31,6 @@ import com.example.data.UiState
 import com.example.data.WifiDirectAndFileEngine
 import com.example.data.WifiDirectPeerUi
 import com.example.data.WifiDirectState
-import com.google.firebase.firestore.FirebaseFirestoreException
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,11 +47,9 @@ data class ActiveTransferProgress(
 )
 
 class SyncViewModel(
-    private val cloudRepository: SyncCloudRepository,
     private val localDao: LocalSyncDao,
     val fileEngine: WifiDirectAndFileEngine,
-    val fileJumpClient: FileJumpClient,
-    private val currentUserId: String
+    val fileJumpClient: FileJumpClient
 ) : ViewModel() {
 
     val currentDeviceId: String = fileEngine.currentDeviceId
@@ -85,89 +79,26 @@ class SyncViewModel(
     private val syncMutex = Mutex()
     private val lastMaterializedHashPerFile = mutableMapOf<String, String>()
 
-    // Two-tier Flow error handling for Firestore streams
     val syncPairsState: StateFlow<UiState<List<SyncPair>>> =
-        cloudRepository.observeSyncPairs(currentUserId)
-            .map<List<SyncPair>, UiState<List<SyncPair>>> { list ->
-                val sorted = list.sortedByDescending { it.updatedAt?.seconds ?: 0L }
-                UiState.Success(sorted)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing sync pairs", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load sync pairs"))
+        fileJumpClient.manifestState
+            .map<_, UiState<List<SyncPair>>> { state ->
+                UiState.Success(state.pairs.sortedByDescending { it.updatedEpochMs })
             }
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = UiState.Loading
+                initialValue = UiState.Success(fileJumpClient.manifestState.value.pairs)
             )
 
     val cloudFilesState: StateFlow<UiState<List<CloudSyncFile>>> =
-        cloudRepository.observeCloudFiles(currentUserId)
-            .map<List<CloudSyncFile>, UiState<List<CloudSyncFile>>> { list ->
-                val sorted = list.sortedByDescending { it.lastModifiedEpochMs }
-                UiState.Success(sorted)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing cloud files", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load synced files"))
+        fileJumpClient.manifestState
+            .map<_, UiState<List<CloudSyncFile>>> { state ->
+                UiState.Success(state.files.sortedByDescending { it.lastModifiedEpochMs })
             }
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = UiState.Loading
-            )
-
-    val cloudLogsState: StateFlow<UiState<List<CloudSyncLog>>> =
-        cloudRepository.observeCloudLogs(currentUserId)
-            .map<List<CloudSyncLog>, UiState<List<CloudSyncLog>>> { list ->
-                val sorted = list.sortedByDescending { it.createdAt?.seconds ?: 0L }
-                UiState.Success(sorted)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing cloud logs", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load cloud audit logs"))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = UiState.Loading
-            )
-
-    val devicesState: StateFlow<UiState<List<SyncDevice>>> =
-        cloudRepository.observeDevices(currentUserId)
-            .map<List<SyncDevice>, UiState<List<SyncDevice>>> { list ->
-                val sorted = list.sortedByDescending { it.updatedAt?.seconds ?: 0L }
-                UiState.Success(sorted)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing devices", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load connected devices"))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = UiState.Loading
+                initialValue = UiState.Success(fileJumpClient.manifestState.value.files)
             )
 
     val localLogsState: StateFlow<List<LocalSyncLogEntity>> =
@@ -176,6 +107,57 @@ class SyncViewModel(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(5000L),
                 initialValue = emptyList()
+            )
+
+    val cloudLogsState: StateFlow<UiState<List<CloudSyncLog>>> =
+        localLogsState
+            .map<List<LocalSyncLogEntity>, UiState<List<CloudSyncLog>>> { list ->
+                UiState.Success(
+                    list.map { l ->
+                        CloudSyncLog(
+                            id = l.localId.toString(),
+                            pairId = l.pairId,
+                            pairName = l.pairName,
+                            level = l.level,
+                            transport = l.transport,
+                            action = l.action,
+                            fileName = l.fileName,
+                            details = l.details,
+                            deviceName = l.deviceName,
+                            bytesTransferred = l.bytesTransferred,
+                            timestampEpochMs = l.timestampEpochMs
+                        )
+                    }
+                )
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000L),
+                initialValue = UiState.Success(emptyList())
+            )
+
+    val devicesState: StateFlow<UiState<List<SyncDevice>>> =
+        fileJumpClient.manifestState
+            .map<_, UiState<List<SyncDevice>>> { state ->
+                val list = state.devices.ifEmpty {
+                    listOf(
+                        SyncDevice(
+                            id = currentDeviceId,
+                            deviceName = currentDeviceName,
+                            deviceModel = Build.MODEL,
+                            transportMode = "FILEJUMP_AND_P2P",
+                            ipAddress = fileEngine.resolveLocalIpv4Address(),
+                            online = true,
+                            syncedFilesCount = state.files.size.toLong()
+                        )
+                    )
+                }
+                UiState.Success(list.sortedByDescending { it.updatedEpochMs })
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000L),
+                initialValue = UiState.Success(emptyList())
             )
 
     val localWatchedFilesState: StateFlow<List<LocalWatchedFileEntity>> =
@@ -189,8 +171,7 @@ class SyncViewModel(
     init {
         fileEngine.initializeWifiDirect()
         bootstrapDeviceAndFileJump()
-        observeSyncedFileJumpSettings()
-        observeIncomingCloudChangesAndAutoMaterialize()
+        startPeriodicFileJumpPolling()
     }
 
     fun refreshPermissionState() {
@@ -198,69 +179,88 @@ class SyncViewModel(
         val wasGranted = _hasAllFilesAccess.value
         _hasAllFilesAccess.value = granted
         if (granted && !wasGranted) {
-            _bannerNotice.value = "All Files Access granted! Syncing folders to exact device paths..."
+            _bannerNotice.value = "All Files Access granted! Syncing folders with FileJump (/SageSaveSync)..."
             syncAllPairsNow()
         }
     }
 
     private fun bootstrapDeviceAndFileJump() {
         viewModelScope.launch {
-            cloudRepository.registerOrHeartbeatDevice(
-                deviceId = currentDeviceId,
-                deviceName = currentDeviceName,
-                deviceModel = android.os.Build.MODEL,
-                transportMode = "CLOUD_AND_P2P",
-                ipAddress = fileEngine.resolveLocalIpv4Address(),
-                online = true,
-                syncedFilesCount = 0L
-            )
+            registerLocalDeviceInManifest(syncedCount = fileJumpClient.manifestState.value.files.size.toLong())
             if (fileJumpClient.getApiToken().isNotBlank()) {
-                fileJumpClient.verifyConnectionAndEnsureRootFolder()
+                val res = fileJumpClient.verifyConnectionAndEnsureRootFolder()
+                if (res.isSuccess) {
+                    fileJumpClient.pullManifestFromFileJump()
+                    autoMaterializeMissingFiles()
+                }
             }
         }
     }
 
     /**
-     * Watches `/users/{userId}/settings/filejump` so when the user enters their FileJump API Token
-     * in the Settings menu on Device 1, Device 2 automatically receives it and connects to `/SageSaveSync`!
+     * Periodically polls FileJump `/SageSaveSync/.sagesavesync_manifest.json` while the app is open
+     * so changes pushed by Device 1 to FileJump are automatically discovered and downloaded on Device 2.
      */
-    private fun observeSyncedFileJumpSettings() {
+    private fun startPeriodicFileJumpPolling() {
         viewModelScope.launch {
-            cloudRepository.observeFileJumpSettings(currentUserId)
-                .catch { e ->
-                    Log.w(TAG, "Error observing FileJump settings: ${e.message}")
+            while (isActive) {
+                delay(18_000L)
+                if (fileJumpClient.getApiToken().isNotBlank() && !_transferProgress.value.isSyncing) {
+                    fileJumpClient.pullManifestFromFileJump()
+                    autoMaterializeMissingFiles()
                 }
-                .collect { remoteSettings ->
-                    if (remoteSettings != null && remoteSettings.syncTokenAcrossDevices && remoteSettings.fileJumpApiToken.isNotBlank()) {
-                        val updated = fileJumpClient.applySyncedTokenIfNeeded(
-                            remoteToken = remoteSettings.fileJumpApiToken,
-                            syncAcrossDevices = remoteSettings.syncTokenAcrossDevices
-                        )
-                        if (updated) {
-                            val res = fileJumpClient.verifyConnectionAndEnsureRootFolder()
-                            res.onSuccess { folderId ->
-                                _bannerNotice.value = "Synced FileJump API Token from your account • Connected to /SageSaveSync (#$folderId)"
-                                syncAllPairsNow()
-                            }
-                        }
-                    }
+            }
+        }
+    }
+
+    private suspend fun autoMaterializeMissingFiles() {
+        val manifest = fileJumpClient.manifestState.value
+        for (pair in manifest.pairs) {
+            val canonicalRoot = File(fileEngine.resolveToCanonicalStoragePath(pair.localUri))
+            if (!canonicalRoot.exists()) {
+                try {
+                    canonicalRoot.mkdirs()
+                } catch (_: Exception) {
                 }
+            }
+            val pairFiles = manifest.files.filter { it.pairId == pair.id }
+            val needsSync = pairFiles.any { remote ->
+                val cacheKey = "${pair.id}:${remote.relativePath}"
+                val targetLocalFile = File(canonicalRoot, remote.relativePath)
+                !targetLocalFile.exists() || lastMaterializedHashPerFile[cacheKey] != remote.sha256Hash
+            }
+            if (needsSync && pair.autoSync) {
+                executeSyncForPair(pair)
+            }
+        }
+    }
+
+    private suspend fun registerLocalDeviceInManifest(syncedCount: Long) {
+        val now = System.currentTimeMillis()
+        val thisDevice = SyncDevice(
+            id = currentDeviceId,
+            deviceName = currentDeviceName,
+            deviceModel = Build.MODEL,
+            transportMode = "FILEJUMP_AND_P2P",
+            ipAddress = fileEngine.resolveLocalIpv4Address(),
+            online = true,
+            syncedFilesCount = syncedCount,
+            updatedEpochMs = now
+        )
+        fileJumpClient.updateAndPushManifest { state ->
+            val others = state.devices.filterNot { it.id == currentDeviceId }
+            state.copy(devices = others + thisDevice)
         }
     }
 
     /**
-     * Saves the FileJump API Token entered in the in-app Settings dialog, optionally syncs it to
-     * `/users/{userId}/settings/filejump` for the user's other signed-in devices, verifies the
-     * connection against `https://filejump.com/api/v1/folders`, and creates `/SageSaveSync`.
+     * Saves the FileJump API Token entered in the in-app Settings dialog, verifies the
+     * connection against `https://filejump.com/api/v1/folders`, creates `/SageSaveSync`,
+     * and pulls any existing folders/files from FileJump.
      */
-    fun saveAndTestFileJumpSettings(apiToken: String, syncAcrossDevices: Boolean) {
+    fun saveAndTestFileJumpSettings(apiToken: String, syncAcrossDevices: Boolean = true) {
         viewModelScope.launch {
-            fileJumpClient.saveApiTokenLocally(apiToken, syncAcrossDevices)
-            cloudRepository.upsertFileJumpSettings(
-                fileJumpApiToken = apiToken,
-                rootFolderName = FileJumpClient.ROOT_FOLDER_NAME,
-                syncTokenAcrossDevices = syncAcrossDevices
-            )
+            fileJumpClient.saveApiTokenLocally(apiToken)
             if (apiToken.isBlank()) {
                 _bannerNotice.value = "Cleared FileJump API Token."
                 return@launch
@@ -278,6 +278,7 @@ class SyncViewModel(
                     bytesTransferred = 0L
                 )
                 _bannerNotice.value = "Connected to FileJump! Root folder '/SageSaveSync' (ID #$rootId) is ready."
+                fileJumpClient.pullManifestFromFileJump()
                 syncAllPairsNow()
             }.onFailure { err ->
                 recordAuditLog(
@@ -291,45 +292,6 @@ class SyncViewModel(
                     bytesTransferred = 0L
                 )
                 _bannerNotice.value = "FileJump connection failed: ${err.localizedMessage}"
-            }
-        }
-    }
-
-    /**
-     * Real-time watcher on Device 2 (and all signed-in devices):
-     * Whenever a SyncPair or CloudSyncFile arrives from another device, automatically creates
-     * the canonical folder (e.g., /storage/emulated/0/spice) and downloads/materializes
-     * every missing or updated subfolder and file from FileJump to local storage!
-     */
-    private fun observeIncomingCloudChangesAndAutoMaterialize() {
-        viewModelScope.launch {
-            combine(syncPairsState, cloudFilesState) { pairsUi, filesUi ->
-                val pairs = (pairsUi as? UiState.Success)?.data.orEmpty()
-                val files = (filesUi as? UiState.Success)?.data.orEmpty()
-                pairs to files
-            }.collect { (pairs, cloudFiles) ->
-                if (pairs.isEmpty()) return@collect
-
-                for (pair in pairs) {
-                    val canonicalRoot = File(fileEngine.resolveToCanonicalStoragePath(pair.localUri))
-                    if (!canonicalRoot.exists()) {
-                        try {
-                            canonicalRoot.mkdirs()
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    val pairRemoteFiles = cloudFiles.filter { it.pairId == pair.id }
-                    val needsAutoDownload = pairRemoteFiles.any { remote ->
-                        val cacheKey = "${pair.id}:${remote.relativePath}"
-                        val targetLocalFile = File(canonicalRoot, remote.relativePath)
-                        !targetLocalFile.exists() || lastMaterializedHashPerFile[cacheKey] != remote.sha256Hash
-                    }
-
-                    if (needsAutoDownload && (pair.autoSync || !canonicalRoot.exists())) {
-                        executeSyncForPair(pair)
-                    }
-                }
             }
         }
     }
@@ -360,8 +322,6 @@ class SyncViewModel(
         includeSubfolders: Boolean
     ) {
         viewModelScope.launch {
-            // Always convert to canonical filesystem path (e.g. /storage/emulated/0/spice)
-            // so both Device 1 and Device 2 sync the exact same directory path!
             val canonicalPath = fileEngine.resolveToCanonicalStoragePath(localUriOrPath)
             val targetDir = File(canonicalPath)
             if (!targetDir.exists()) {
@@ -371,12 +331,14 @@ class SyncViewModel(
                 }
             }
 
-            val pairId = "pair_${name.lowercase().replace(Regex("[^a-z0-9]"), "_").take(24)}_${System.currentTimeMillis() % 100000}"
+            // Use deterministic pair ID by folder name so both devices map the same folder name cleanly
+            val cleanSlug = name.lowercase().replace(Regex("[^a-z0-9]"), "_").take(32).ifBlank { "folder" }
+            val pairId = "pair_$cleanSlug"
             val scanned = fileEngine.scanSyncTarget(canonicalPath, includeSubfolders)
             val totalBytes = scanned.sumOf { it.sizeBytes }
 
-            val res = cloudRepository.createSyncPair(
-                pairId = pairId,
+            val createdPair = SyncPair(
+                id = pairId,
                 name = name,
                 localUri = canonicalPath,
                 targetType = targetType.name,
@@ -387,58 +349,41 @@ class SyncViewModel(
                 fileCount = scanned.size.toLong(),
                 totalBytes = totalBytes,
                 lastSyncStatus = "IDLE",
-                lastSyncedDeviceName = currentDeviceName
+                lastSyncedDeviceName = currentDeviceName,
+                updatedEpochMs = System.currentTimeMillis()
             )
 
-            res.onSuccess { createdId ->
-                val backendLabel = if (fileJumpClient.getApiToken().isNotBlank()) "FileJump (/SageSaveSync/$name)" else "Firebase Cloud"
-                recordAuditLog(
-                    pairId = createdId,
-                    pairName = name,
-                    level = "INFO",
-                    transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
-                    action = "FOLDER_PAIR_ADDED",
-                    fileName = canonicalPath,
-                    details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) using $backendLabel & ${conflictPolicy.label}.",
-                    bytesTransferred = 0L
-                )
-                _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with $backendLabel..."
-                val createdPair = SyncPair(
-                    id = createdId,
-                    userId = currentUserId,
-                    name = name,
-                    localUri = canonicalPath,
-                    targetType = targetType.name,
-                    conflictPolicy = conflictPolicy.name,
-                    syncDirection = syncDirection.name,
-                    autoSync = autoSync,
-                    includeSubfolders = includeSubfolders,
-                    fileCount = scanned.size.toLong(),
-                    totalBytes = totalBytes,
-                    lastSyncStatus = "IDLE",
-                    lastSyncedDeviceName = currentDeviceName
-                )
-                executeSyncForPair(createdPair)
-            }.onFailure { err ->
-                _bannerNotice.value = "Could not create sync folder: ${err.localizedMessage}"
+            fileJumpClient.updateAndPushManifest { state ->
+                val others = state.pairs.filterNot { it.id == pairId }
+                state.copy(pairs = others + createdPair)
             }
+
+            recordAuditLog(
+                pairId = pairId,
+                pairName = name,
+                level = "INFO",
+                transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
+                action = "FOLDER_PAIR_ADDED",
+                fileName = canonicalPath,
+                details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) for FileJump (/SageSaveSync/$name) & ${conflictPolicy.label}.",
+                bytesTransferred = 0L
+            )
+            _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with FileJump (/SageSaveSync/$name)..."
+            executeSyncForPair(createdPair)
         }
     }
 
     fun updatePairConflictPolicy(pair: SyncPair, newPolicy: ConflictPolicy) {
         viewModelScope.launch {
             val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
-            cloudRepository.updateSyncPairStats(
-                pairId = pair.id,
+            val updatedPair = pair.copy(
                 conflictPolicy = newPolicy.name,
-                targetType = pair.targetType,
-                syncDirection = pair.syncDirection,
-                autoSync = pair.autoSync,
-                fileCount = pair.fileCount,
-                totalBytes = pair.totalBytes,
-                lastSyncStatus = pair.lastSyncStatus,
-                lastSyncedDeviceName = currentDeviceName
+                lastSyncedDeviceName = currentDeviceName,
+                updatedEpochMs = System.currentTimeMillis()
             )
+            fileJumpClient.updateAndPushManifest { state ->
+                state.copy(pairs = state.pairs.map { if (it.id == pair.id) updatedPair else it })
+            }
             recordAuditLog(
                 pairId = pair.id,
                 pairName = pair.name,
@@ -456,17 +401,14 @@ class SyncViewModel(
     fun togglePairAutoSync(pair: SyncPair) {
         viewModelScope.launch {
             val nextAuto = !pair.autoSync
-            cloudRepository.updateSyncPairStats(
-                pairId = pair.id,
-                conflictPolicy = pair.conflictPolicy,
-                targetType = pair.targetType,
-                syncDirection = pair.syncDirection,
+            val updatedPair = pair.copy(
                 autoSync = nextAuto,
-                fileCount = pair.fileCount,
-                totalBytes = pair.totalBytes,
-                lastSyncStatus = pair.lastSyncStatus,
-                lastSyncedDeviceName = currentDeviceName
+                lastSyncedDeviceName = currentDeviceName,
+                updatedEpochMs = System.currentTimeMillis()
             )
+            fileJumpClient.updateAndPushManifest { state ->
+                state.copy(pairs = state.pairs.map { if (it.id == pair.id) updatedPair else it })
+            }
             recordAuditLog(
                 pairId = pair.id,
                 pairName = pair.name,
@@ -482,7 +424,12 @@ class SyncViewModel(
 
     fun deleteSyncPair(pair: SyncPair) {
         viewModelScope.launch {
-            cloudRepository.deleteSyncPair(pair.id)
+            fileJumpClient.updateAndPushManifest { state ->
+                state.copy(
+                    pairs = state.pairs.filterNot { it.id == pair.id },
+                    files = state.files.filterNot { it.pairId == pair.id }
+                )
+            }
             localDao.deleteFilesForPair(pair.id)
             recordAuditLog(
                 pairId = pair.id,
@@ -499,12 +446,19 @@ class SyncViewModel(
     }
 
     fun syncAllPairsNow() {
-        val pairs = (syncPairsState.value as? UiState.Success)?.data.orEmpty()
-        if (pairs.isEmpty()) {
-            _bannerNotice.value = "No sync folders configured yet. Tap 'Add Folder' to pick a folder."
-            return
-        }
         viewModelScope.launch {
+            if (fileJumpClient.getApiToken().isNotBlank()) {
+                fileJumpClient.pullManifestFromFileJump()
+            }
+            val pairs = (syncPairsState.value as? UiState.Success)?.data.orEmpty()
+            if (pairs.isEmpty()) {
+                _bannerNotice.value = if (fileJumpClient.getApiToken().isBlank()) {
+                    "Enter your FileJump API Token in Settings, or tap 'Add Folder' to select a folder."
+                } else {
+                    "No sync folders configured yet. Tap 'Add Folder' to pick a folder."
+                }
+                return@launch
+            }
             for (pair in pairs) {
                 executeSyncForPair(pair)
             }
@@ -513,14 +467,16 @@ class SyncViewModel(
 
     fun syncSinglePairNow(pair: SyncPair) {
         viewModelScope.launch {
+            if (fileJumpClient.getApiToken().isNotBlank()) {
+                fileJumpClient.pullManifestFromFileJump()
+            }
             executeSyncForPair(pair)
         }
     }
 
     /**
-     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine with FileJump Primary
-     * Cloud Storage (`/SageSaveSync/<PairName>`) + Firebase Real-Time Sync and Exact Canonical
-     * Path Materialization (`/storage/emulated/0/...`).
+     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine using FileJump Cloud Storage
+     * (`/SageSaveSync/<PairName>`) and Exact Canonical Path Materialization (`/storage/emulated/0/...`).
      */
     private suspend fun executeSyncForPair(pair: SyncPair) = syncMutex.withLock {
         val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
@@ -528,9 +484,8 @@ class SyncViewModel(
         val direction = SyncDirection.fromRaw(pair.syncDirection)
         val transportLabel = if (pair.targetType == SyncTargetType.WIFI_DIRECT.name) "WIFI_DIRECT" else "CLOUD"
         val isFileJumpActive = fileJumpClient.getApiToken().isNotBlank()
-        val backendName = if (isFileJumpActive) "FileJump (/SageSaveSync/${pair.name})" else "Firebase Cloud"
+        val backendName = "FileJump (/SageSaveSync/${pair.name})"
 
-        // Ensure canonical directory exists on this device right away (e.g. /storage/emulated/0/spice)
         val rootDir = File(canonicalPath)
         if (!rootDir.exists()) {
             try {
@@ -539,7 +494,10 @@ class SyncViewModel(
             }
         }
 
-        // Also ensure `/SageSaveSync/<PairName>` exists on FileJump when FileJump token is configured
+        if (!isFileJumpActive && pair.targetType != SyncTargetType.WIFI_DIRECT.name) {
+            _bannerNotice.value = "Please enter your FileJump API Token in Settings (gear icon) to sync '${pair.name}' with /SageSaveSync."
+        }
+
         if (isFileJumpActive) {
             fileJumpClient.ensureFolderHierarchy(pair.name, "")
         }
@@ -554,13 +512,11 @@ class SyncViewModel(
         )
 
         val localScanned = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
-        val existingCloudFiles = (cloudFilesState.value as? UiState.Success)?.data
-            .orEmpty()
+        val existingCloudFiles = fileJumpClient.manifestState.value.files
             .filter { it.pairId == pair.id }
 
         val localMap = localScanned.associateBy { it.relativePath }
         val remoteMap = existingCloudFiles.associateBy { it.relativePath }
-        // Sort so parent directories are processed before files inside them
         val allPaths = (localMap.keys + remoteMap.keys).sortedWith(
             compareBy<String> { it.count { ch -> ch == '/' } }.thenBy { it }
         )
@@ -571,6 +527,8 @@ class SyncViewModel(
         var conflictWinsCount = 0
         var unchangedCount = 0
         var bytesMoved = 0L
+
+        val updatedFilesForPair = remoteMap.toMutableMap()
 
         for (relPath in allPaths) {
             processed++
@@ -587,16 +545,17 @@ class SyncViewModel(
             )
 
             when {
-                // Case 1: Present locally on this device, not yet in remote index -> Upload to FileJump + Firebase Notification Index
+                // Case 1: Present locally on this device, not yet in FileJump -> Upload to FileJump
                 localFile != null && remoteFile == null -> {
                     if (direction != SyncDirection.DOWNLOAD_ONLY) {
-                        val storageSummary = uploadLocalItemToCloud(
+                        val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
                             pairFolderName = pair.name,
                             pairId = pair.id,
                             existingRemoteFile = null,
                             localItem = localFile,
                             version = 1L
                         )
+                        updatedFilesForPair[relPath] = uploadedRecord
                         lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
                         uploadedCount++
                         bytesMoved += localFile.sizeBytes
@@ -606,7 +565,7 @@ class SyncViewModel(
                             pairName = pair.name,
                             level = "SUCCESS",
                             transport = transportLabel,
-                            action = if (localFile.isDirectory) "SUBFOLDER_CREATED_CLOUD" else "UPLOADED_TO_FILEJUMP",
+                            action = if (localFile.isDirectory) "SUBFOLDER_CREATED_FILEJUMP" else "UPLOADED_TO_FILEJUMP",
                             fileName = localFile.relativePath,
                             details = if (localFile.isDirectory) {
                                 "Created subfolder '$canonicalPath/${localFile.relativePath}' in $storageSummary."
@@ -618,10 +577,10 @@ class SyncViewModel(
                     }
                 }
 
-                // Case 2: Present remotely in FileJump/Cloud, missing locally on THIS device -> Download & create at exact same path!
+                // Case 2: Present remotely in FileJump, missing locally on THIS device -> Download & create at exact same path!
                 localFile == null && remoteFile != null -> {
                     if (direction != SyncDirection.UPLOAD_ONLY) {
-                        val rawBytes = downloadRemoteBytesFromCloud(remoteFile)
+                        val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
                         val written = fileEngine.writeLocalFileOrDirectory(
                             pairLocalUriOrPath = canonicalPath,
                             relativePath = remoteFile.relativePath,
@@ -636,8 +595,10 @@ class SyncViewModel(
                             bytesMoved += remoteFile.sizeBytes
                             cacheWatchedFileLocally(pair.id, written, remoteFile.sourceDeviceName)
                             val isDir = remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE
-                            val fjId = fileEngine.extractFileJumpId(remoteFile.contentPreview)
-                            val sourceStorage = if (fjId.isNotBlank()) "FileJump (/SageSaveSync/${pair.name} • File #$fjId)" else "Firebase Cloud"
+                            val fjId = remoteFile.fileJumpId.ifBlank {
+                                fileEngine.extractFileJumpId(remoteFile.contentPreview)
+                            }
+                            val sourceStorage = "FileJump (/SageSaveSync/${pair.name}${if (fjId.isNotBlank()) " • File #$fjId" else ""})"
                             recordAuditLog(
                                 pairId = pair.id,
                                 pairName = pair.name,
@@ -659,16 +620,17 @@ class SyncViewModel(
                 // Case 3: Exists both locally and remotely -> Compare SHA-256 & Apply Keep-Most-Recent!
                 localFile != null && remoteFile != null -> {
                     lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
-                    // If FileJump was just enabled and the remote file wasn't uploaded to FileJump yet, mirror it to FileJump!
-                    val remoteHasFileJumpId = fileEngine.extractFileJumpId(remoteFile.contentPreview).isNotBlank()
+                    val remoteHasFileJumpId = remoteFile.fileJumpId.isNotBlank() ||
+                        fileEngine.extractFileJumpId(remoteFile.contentPreview).isNotBlank()
                     if (!localFile.isDirectory && isFileJumpActive && !remoteHasFileJumpId && localFile.sha256Hash == remoteFile.sha256Hash) {
-                        uploadLocalItemToCloud(
+                        val (mirrored, _) = uploadLocalItemToFileJump(
                             pairFolderName = pair.name,
                             pairId = pair.id,
                             existingRemoteFile = remoteFile,
                             localItem = localFile,
                             version = remoteFile.version
                         )
+                        updatedFilesForPair[relPath] = mirrored
                     }
 
                     if (localFile.isDirectory || localFile.sha256Hash == remoteFile.sha256Hash) {
@@ -678,15 +640,15 @@ class SyncViewModel(
                         when (policy) {
                             ConflictPolicy.KEEP_MOST_RECENT -> {
                                 if (localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs) {
-                                    // Local file is more recent -> Local wins, push to FileJump + Firebase Index
                                     val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
-                                    val storageSummary = uploadLocalItemToCloud(
+                                    val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
                                         pairFolderName = pair.name,
                                         pairId = pair.id,
                                         existingRemoteFile = remoteFile,
                                         localItem = localFile,
                                         version = remoteFile.version + 1L
                                     )
+                                    updatedFilesForPair[relPath] = uploadedRecord
                                     lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
                                     conflictWinsCount++
                                     uploadedCount++
@@ -703,9 +665,8 @@ class SyncViewModel(
                                         bytesTransferred = localFile.sizeBytes
                                     )
                                 } else {
-                                    // Remote file in FileJump/Cloud is more recent -> Remote wins, overwrite local path
                                     val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val rawBytes = downloadRemoteBytesFromCloud(remoteFile)
+                                    val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
                                     val updatedLocal = fileEngine.writeLocalFileOrDirectory(
                                         pairLocalUriOrPath = canonicalPath,
                                         relativePath = remoteFile.relativePath,
@@ -735,13 +696,14 @@ class SyncViewModel(
                             }
 
                             ConflictPolicy.SOURCE_WINS -> {
-                                val storageSummary = uploadLocalItemToCloud(
+                                val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
                                     pairFolderName = pair.name,
                                     pairId = pair.id,
                                     existingRemoteFile = remoteFile,
                                     localItem = localFile,
                                     version = remoteFile.version + 1L
                                 )
+                                updatedFilesForPair[relPath] = uploadedRecord
                                 conflictWinsCount++
                                 uploadedCount++
                                 bytesMoved += localFile.sizeBytes
@@ -760,7 +722,7 @@ class SyncViewModel(
 
                             ConflictPolicy.KEEP_BOTH -> {
                                 val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "bak")}"
-                                val rawBytes = downloadRemoteBytesFromCloud(remoteFile)
+                                val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
                                 fileEngine.writeLocalFileOrDirectory(
                                     pairLocalUriOrPath = canonicalPath,
                                     relativePath = conflictCopyName,
@@ -792,28 +754,37 @@ class SyncViewModel(
         val finalScan = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
         val finalBytes = finalScan.sumOf { it.sizeBytes }
         val finalStatus = if (conflictWinsCount > 0) "CONFLICT_RESOLVED" else "SYNCED"
+        val now = System.currentTimeMillis()
 
-        cloudRepository.updateSyncPairStats(
-            pairId = pair.id,
-            conflictPolicy = pair.conflictPolicy,
-            targetType = pair.targetType,
-            syncDirection = pair.syncDirection,
-            autoSync = pair.autoSync,
+        val updatedPair = pair.copy(
             fileCount = finalScan.size.toLong(),
             totalBytes = finalBytes,
             lastSyncStatus = finalStatus,
-            lastSyncedDeviceName = currentDeviceName
+            lastSyncedDeviceName = currentDeviceName,
+            updatedEpochMs = now
         )
 
-        cloudRepository.registerOrHeartbeatDevice(
-            deviceId = currentDeviceId,
+        val thisDevice = SyncDevice(
+            id = currentDeviceId,
             deviceName = currentDeviceName,
-            deviceModel = android.os.Build.MODEL,
-            transportMode = "CLOUD_AND_P2P",
+            deviceModel = Build.MODEL,
+            transportMode = "FILEJUMP_AND_P2P",
             ipAddress = fileEngine.resolveLocalIpv4Address(),
             online = true,
-            syncedFilesCount = finalScan.size.toLong()
+            syncedFilesCount = finalScan.size.toLong(),
+            updatedEpochMs = now
         )
+
+        fileJumpClient.updateAndPushManifest { state ->
+            val otherPairs = state.pairs.filterNot { it.id == pair.id }
+            val otherFiles = state.files.filterNot { it.pairId == pair.id }
+            val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
+            state.copy(
+                pairs = otherPairs + updatedPair,
+                files = otherFiles + updatedFilesForPair.values,
+                devices = otherDevices + thisDevice
+            )
+        }
 
         val summary = "Synced '$canonicalPath' via $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $conflictWinsCount conflict(s) resolved."
         _transferProgress.value = ActiveTransferProgress(
@@ -831,23 +802,21 @@ class SyncViewModel(
     }
 
     /**
-     * Uploads a local file or directory to FileJump (`/SageSaveSync/<pairFolderName>/<relativePath>`)
-     * when the user has entered their FileJump API Token in Settings, and publishes the real-time
-     * notification metadata to Firebase Firestore (`cloud_files`).
-     * Falls back to Firebase inline/multi-chunk storage if FileJump token is not set.
+     * Uploads a local file or directory directly to FileJump (`/SageSaveSync/<pairFolderName>/<relativePath>`)
+     * and returns the updated `CloudSyncFile` manifest entry + human-readable storage summary.
      */
-    private suspend fun uploadLocalItemToCloud(
+    private suspend fun uploadLocalItemToFileJump(
         pairFolderName: String,
         pairId: String,
         existingRemoteFile: CloudSyncFile?,
         localItem: ScannedFileItem,
         version: Long
-    ): String {
-        val existingFileId = existingRemoteFile?.id
-        val targetDocId = existingFileId ?: "${pairId}_${localItem.relativePath}"
+    ): Pair<CloudSyncFile, String> {
+        val targetDocId = existingRemoteFile?.id ?: "${pairId}_${localItem.relativePath}"
         val hasFileJumpToken = fileJumpClient.getApiToken().isNotBlank()
 
         var payloadEnvelope: String
+        var uploadedFileJumpId = ""
         var storageDescription: String
 
         if (localItem.isDirectory) {
@@ -856,48 +825,38 @@ class SyncViewModel(
                 storageDescription = if (fjFolderId != null) {
                     "FileJump (/SageSaveSync/$pairFolderName/${localItem.relativePath} • Folder #$fjFolderId)"
                 } else {
-                    "Firebase Cloud"
+                    "FileJump (/SageSaveSync/$pairFolderName/${localItem.relativePath})"
                 }
             } else {
-                storageDescription = "Firebase Cloud"
+                storageDescription = "Local Manifest (Set FileJump API Token in Settings to push online)"
             }
             payloadEnvelope = "${WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX}${localItem.relativePath}"
         } else {
-            val previousFjId = existingRemoteFile?.contentPreview?.let { fileEngine.extractFileJumpId(it) }
-            val uploadedFileJumpId = if (hasFileJumpToken) {
-                fileJumpClient.uploadBinaryFile(
+            val previousFjId = existingRemoteFile?.fileJumpId?.ifBlank {
+                fileEngine.extractFileJumpId(existingRemoteFile.contentPreview)
+            }
+            if (hasFileJumpToken) {
+                uploadedFileJumpId = fileJumpClient.uploadBinaryFile(
                     pairFolderName = pairFolderName,
                     relativePath = localItem.relativePath,
                     fileName = localItem.fileName,
                     mimeType = localItem.mimeType,
                     rawBytes = localItem.rawBytes,
                     previousFileJumpId = previousFjId
-                ).getOrNull()
-            } else {
-                null
+                ).getOrNull().orEmpty()
             }
 
-            if (!uploadedFileJumpId.isNullOrBlank()) {
+            if (uploadedFileJumpId.isNotBlank()) {
                 payloadEnvelope = fileEngine.encodeFileJumpEnvelope(uploadedFileJumpId, localItem.rawBytes)
                 storageDescription = "FileJump (/SageSaveSync/$pairFolderName • File #$uploadedFileJumpId)"
-            } else if (localItem.rawBytes.size > WifiDirectAndFileEngine.MAX_INLINE_BINARY_BYTES) {
-                val base64Chunks = fileEngine.splitBytesIntoBase64Chunks(localItem.rawBytes)
-                cloudRepository.uploadFileChunks(
-                    fileDocId = targetDocId,
-                    pairId = pairId,
-                    sha256Hash = localItem.sha256Hash,
-                    base64Chunks = base64Chunks
-                )
-                payloadEnvelope = fileEngine.encodePayloadEnvelope(localItem.rawBytes)
-                storageDescription = "Firebase Multi-Chunk (${base64Chunks.size} chunks)"
             } else {
                 payloadEnvelope = fileEngine.encodePayloadEnvelope(localItem.rawBytes)
-                storageDescription = "Firebase Cloud"
+                storageDescription = "FileJump (/SageSaveSync/$pairFolderName)"
             }
         }
 
-        cloudRepository.upsertCloudFile(
-            existingFileId = existingFileId,
+        val record = CloudSyncFile(
+            id = targetDocId,
             pairId = pairId,
             relativePath = localItem.relativePath,
             fileName = localItem.fileName,
@@ -908,18 +867,16 @@ class SyncViewModel(
             sourceDeviceId = currentDeviceId,
             sourceDeviceName = currentDeviceName,
             contentPreview = payloadEnvelope,
+            fileJumpId = uploadedFileJumpId,
             version = version
         )
-        return storageDescription
+        return record to storageDescription
     }
 
     /**
-     * Downloads raw binary bytes for a remote file:
-     * 1. If the file has a FileJump ID (`FJ_V1:<fileJumpId>|...`) and FileJump token is configured,
-     *    downloads directly from FileJump (`GET /api/v1/files/{id}/download`) at full HTTP speed.
-     * 2. Otherwise falls back to Firebase multi-chunk or inline Base64 payload.
+     * Downloads raw binary bytes for a remote file directly from FileJump (`GET /api/v1/files/{id}/download`).
      */
-    private suspend fun downloadRemoteBytesFromCloud(
+    private suspend fun downloadRemoteBytesFromFileJump(
         remoteFile: CloudSyncFile
     ): ByteArray {
         if (remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
@@ -927,23 +884,13 @@ class SyncViewModel(
         ) {
             return ByteArray(0)
         }
-        val fileJumpId = fileEngine.extractFileJumpId(remoteFile.contentPreview)
+        val fileJumpId = remoteFile.fileJumpId.ifBlank {
+            fileEngine.extractFileJumpId(remoteFile.contentPreview)
+        }
         if (fileJumpId.isNotBlank() && fileJumpClient.getApiToken().isNotBlank()) {
             val fjBytes = fileJumpClient.downloadBinaryFile(fileJumpId).getOrNull()
             if (fjBytes != null && (fjBytes.isNotEmpty() || remoteFile.sizeBytes == 0L)) {
                 return fjBytes
-            }
-        }
-        if (fileEngine.isChunkedEnvelope(remoteFile.contentPreview)) {
-            val totalChunks = fileEngine.extractChunkCount(remoteFile.contentPreview)
-            if (totalChunks > 0) {
-                val downloadedChunks = cloudRepository.downloadFileChunks(
-                    fileDocId = remoteFile.id,
-                    totalChunks = totalChunks
-                ).getOrNull()
-                if (!downloadedChunks.isNullOrEmpty()) {
-                    return fileEngine.reassembleBase64Chunks(downloadedChunks)
-                }
             }
         }
         return fileEngine.decodeRawBytesFromEnvelope(remoteFile.contentPreview)
@@ -988,51 +935,54 @@ class SyncViewModel(
                     }
                 }
 
-                "REMOTE_NEWER" -> {
-                    val newerMs = nowMs + 45_000L
-                    val peerName = "Secondary Android Device (Peer)"
-                    val existingCloud = (cloudFilesState.value as? UiState.Success)?.data
-                        .orEmpty()
+                "REMOTE_NEWER", "REMOTE_OLDER" -> {
+                    val simulatedMs = if (simulateOrigin == "REMOTE_NEWER") {
+                        nowMs + 45_000L
+                    } else {
+                        (nowMs - 120_000L).coerceAtLeast(1000L)
+                    }
+                    val peerName = "Secondary Android Device (FileJump Peer)"
+                    val existingCloud = fileJumpClient.manifestState.value.files
                         .firstOrNull { it.pairId == pair.id && it.relativePath == relativePath }
-                    cloudRepository.upsertCloudFile(
-                        existingFileId = existingCloud?.id,
-                        pairId = pair.id,
-                        relativePath = relativePath,
-                        fileName = fileName,
-                        mimeType = fileEngine.guessMimeType(fileName),
-                        sizeBytes = bytes.size.toLong(),
-                        lastModifiedEpochMs = newerMs,
-                        sha256Hash = sha,
-                        sourceDeviceId = "dev_secondary_peer",
-                        sourceDeviceName = peerName,
-                        contentPreview = envelope,
-                        version = (existingCloud?.version ?: 1L) + 1L
-                    )
-                    delay(200)
-                    executeSyncForPair(pair)
-                }
 
-                "REMOTE_OLDER" -> {
-                    val olderMs = (nowMs - 120_000L).coerceAtLeast(1000L)
-                    val peerName = "Secondary Android Device (Peer)"
-                    val existingCloud = (cloudFilesState.value as? UiState.Success)?.data
-                        .orEmpty()
-                        .firstOrNull { it.pairId == pair.id && it.relativePath == relativePath }
-                    cloudRepository.upsertCloudFile(
-                        existingFileId = existingCloud?.id,
+                    val uploadedFjId = if (fileJumpClient.getApiToken().isNotBlank()) {
+                        fileJumpClient.uploadBinaryFile(
+                            pairFolderName = pair.name,
+                            relativePath = relativePath,
+                            fileName = fileName,
+                            mimeType = fileEngine.guessMimeType(fileName),
+                            rawBytes = bytes,
+                            previousFileJumpId = existingCloud?.fileJumpId
+                        ).getOrNull().orEmpty()
+                    } else {
+                        ""
+                    }
+
+                    val simulatedFile = CloudSyncFile(
+                        id = existingCloud?.id ?: "${pair.id}_$relativePath",
                         pairId = pair.id,
                         relativePath = relativePath,
                         fileName = fileName,
                         mimeType = fileEngine.guessMimeType(fileName),
                         sizeBytes = bytes.size.toLong(),
-                        lastModifiedEpochMs = olderMs,
+                        lastModifiedEpochMs = simulatedMs,
                         sha256Hash = sha,
-                        sourceDeviceId = "dev_secondary_peer",
+                        sourceDeviceId = "dev_filejump_peer",
                         sourceDeviceName = peerName,
-                        contentPreview = envelope,
+                        contentPreview = if (uploadedFjId.isNotBlank()) {
+                            fileEngine.encodeFileJumpEnvelope(uploadedFjId, bytes)
+                        } else {
+                            envelope
+                        },
+                        fileJumpId = uploadedFjId,
                         version = (existingCloud?.version ?: 1L) + 1L
                     )
-                    delay(200)
+
+                    fileJumpClient.updateAndPushManifest { state ->
+                        val others = state.files.filterNot { it.pairId == pair.id && it.relativePath == relativePath }
+                        state.copy(files = others + simulatedFile)
+                    }
+                    delay(150)
                     executeSyncForPair(pair)
                 }
             }
@@ -1190,13 +1140,12 @@ class SyncViewModel(
 
     fun buildExportableAuditLogReport(): String {
         val localLogs = localLogsState.value
-        val cloudLogs = (cloudLogsState.value as? UiState.Success)?.data.orEmpty()
         val sb = StringBuilder()
         sb.appendLine("======================================================================")
-        sb.appendLine("SAGESAVESYNC MULTI-DEVICE FILEJUMP & FIREBASE CLOUD AUDIT LOG")
+        sb.appendLine("SAGESAVESYNC MULTI-DEVICE FILEJUMP (/SageSaveSync) & P2P AUDIT LOG")
         sb.appendLine("Generated by: $currentDeviceName ($currentDeviceId)")
         sb.appendLine("Export Timestamp: ${formatEpochMs(System.currentTimeMillis())}")
-        sb.appendLine("Local Entries: ${localLogs.size} | Cloud Fleet Entries: ${cloudLogs.size}")
+        sb.appendLine("Total Entries: ${localLogs.size}")
         sb.appendLine("======================================================================")
         sb.appendLine()
 
@@ -1255,17 +1204,6 @@ class SyncViewModel(
                 timestampEpochMs = System.currentTimeMillis()
             )
         )
-        cloudRepository.recordCloudLog(
-            pairId = pairId,
-            pairName = pairName,
-            level = level,
-            transport = transport,
-            action = action,
-            fileName = fileName,
-            details = details,
-            deviceName = currentDeviceName,
-            bytesTransferred = bytesTransferred
-        )
     }
 
     override fun onCleared() {
@@ -1274,8 +1212,6 @@ class SyncViewModel(
     }
 
     companion object {
-        private const val TAG = "SyncViewModel"
-
         fun formatBytes(bytes: Long): String {
             if (bytes < 1024L) return "$bytes B"
             val kb = bytes / 1024.0

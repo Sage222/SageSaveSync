@@ -543,7 +543,7 @@ fun FullAuditLogsTab(
     val unifiedLogs = remember(localLogs, cloudLogs, showCloudStream, selectedLevelFilter, selectedTransportFilter, searchQuery) {
         val rawItems = if (showCloudStream && cloudLogs.isNotEmpty()) {
             cloudLogs.map { c ->
-                val epochMs = (c.createdAt?.seconds ?: 0L) * 1000L + (c.createdAt?.nanoseconds ?: 0) / 1_000_000L
+                val epochMs = c.timestampEpochMs
                 UnifiedAuditLogItem(
                     key = "cloud_${c.id}",
                     pairName = c.pairName,

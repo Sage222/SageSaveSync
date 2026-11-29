@@ -474,7 +474,7 @@ fun SyncPairsDashboardTab(
 
                     items(pairs, key = { it.id }) { pair ->
                         val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
-                        val existsLocally = remember(canonicalPath, pair.updatedAt) {
+                        val existsLocally = remember(canonicalPath, pair.updatedEpochMs) {
                             File(canonicalPath).exists()
                         }
                         SyncPairCard(
@@ -1481,27 +1481,11 @@ fun SageSaveSyncSettingsDialog(
                         .testTag("settings_filejump_token_input")
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Sync API Token Across My Devices",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Text(
-                            text = "Automatically configures your other signed-in devices via your private account",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = syncAcrossDevices,
-                        onCheckedChange = { syncAcrossDevices = it }
-                    )
-                }
+                Text(
+                    text = "Enter the same FileJump API Token in Settings on each of your Android devices. They will automatically share and sync all folders inside /SageSaveSync on your FileJump drive.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 if (apiTokenInput.isNotBlank()) {
                     Row(
