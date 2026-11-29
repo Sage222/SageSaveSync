@@ -1,0 +1,318 @@
+{
+  "entities": {
+    "SyncPair": {
+      "title": "SyncPair",
+      "description": "Configuration for a file or folder synchronization pair across devices with conflict resolution rules.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display label for the synced folder or file target."
+        },
+        "localUri": {
+          "type": "string",
+          "description": "Storage Access Framework URI or local workspace path."
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["CLOUD", "WIFI_DIRECT", "HYBRID"],
+          "description": "Transport mode for synchronization."
+        },
+        "conflictPolicy": {
+          "type": "string",
+          "enum": ["KEEP_MOST_RECENT", "SOURCE_WINS", "KEEP_BOTH"],
+          "description": "How file conflicts are resolved when timestamps or hashes differ."
+        },
+        "syncDirection": {
+          "type": "string",
+          "enum": ["TWO_WAY", "UPLOAD_ONLY", "DOWNLOAD_ONLY"],
+          "description": "Direction of synchronization."
+        },
+        "autoSync": {
+          "type": "boolean",
+          "description": "Whether changes automatically trigger sync."
+        },
+        "includeSubfolders": {
+          "type": "boolean",
+          "description": "Whether recursive subdirectories are included."
+        },
+        "fileCount": {
+          "type": "integer",
+          "description": "Number of tracked files in this sync pair."
+        },
+        "totalBytes": {
+          "type": "integer",
+          "description": "Total size in bytes across tracked files."
+        },
+        "lastSyncStatus": {
+          "type": "string",
+          "enum": ["IDLE", "SYNCING", "SYNCED", "CONFLICT_RESOLVED", "ERROR"],
+          "description": "Most recent synchronization result status."
+        },
+        "lastSyncedDeviceName": {
+          "type": "string",
+          "description": "Name of the device that last ran sync on this pair."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp populated via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp populated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "localUri",
+        "targetType",
+        "conflictPolicy",
+        "syncDirection",
+        "autoSync",
+        "includeSubfolders",
+        "fileCount",
+        "totalBytes",
+        "lastSyncStatus",
+        "lastSyncedDeviceName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudSyncFile": {
+      "title": "CloudSyncFile",
+      "description": "Synchronized file state, SHA-256 hash, modification epoch timestamp for Keep Most Recent resolution, and payload preview.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "pairId": {
+          "type": "string",
+          "description": "ID of the parent SyncPair."
+        },
+        "relativePath": {
+          "type": "string",
+          "description": "Relative file path inside the sync folder."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "File name with extension."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the file."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "File size in bytes."
+        },
+        "lastModifiedEpochMs": {
+          "type": "integer",
+          "description": "File modification epoch time in milliseconds used for Keep Most Recent conflict resolution."
+        },
+        "sha256Hash": {
+          "type": "string",
+          "description": "SHA-256 content checksum."
+        },
+        "sourceDeviceId": {
+          "type": "string",
+          "description": "Unique identifier of the device that produced this version."
+        },
+        "sourceDeviceName": {
+          "type": "string",
+          "description": "Human-readable name of the device that produced this version."
+        },
+        "contentPreview": {
+          "type": "string",
+          "description": "Synchronized text or Base64 file payload (up to 64KB)."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Monotonically increasing revision counter."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "pairId",
+        "relativePath",
+        "fileName",
+        "mimeType",
+        "sizeBytes",
+        "lastModifiedEpochMs",
+        "sha256Hash",
+        "sourceDeviceId",
+        "sourceDeviceName",
+        "contentPreview",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudSyncLog": {
+      "title": "CloudSyncLog",
+      "description": "Detailed audit log entry recording sync transfers, Keep Most Recent conflict decisions, hashes, and transport metrics.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "pairId": {
+          "type": "string",
+          "description": "Associated SyncPair ID."
+        },
+        "pairName": {
+          "type": "string",
+          "description": "Associated SyncPair name."
+        },
+        "level": {
+          "type": "string",
+          "enum": ["INFO", "SUCCESS", "CONFLICT", "WARN", "ERROR"],
+          "description": "Log severity and classification."
+        },
+        "transport": {
+          "type": "string",
+          "enum": ["CLOUD", "WIFI_DIRECT", "LOCAL_ENGINE"],
+          "description": "Transport channel used for the operation."
+        },
+        "action": {
+          "type": "string",
+          "description": "Operation code such as KEEP_MOST_RECENT_WIN, FILE_UPLOADED, FILE_DOWNLOADED, or WIFI_DIRECT_TRANSFER."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Target file name involved in the event."
+        },
+        "details": {
+          "type": "string",
+          "description": "Full diagnostic details including modification timestamps, winning device, and checksums."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Device that recorded the log entry."
+        },
+        "bytesTransferred": {
+          "type": "integer",
+          "description": "Number of bytes transferred during this operation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "pairId",
+        "pairName",
+        "level",
+        "transport",
+        "action",
+        "fileName",
+        "details",
+        "deviceName",
+        "bytesTransferred",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncDevice": {
+      "title": "SyncDevice",
+      "description": "Registered peer device participating in Cloud or Wi-Fi Direct file synchronization.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "User-friendly device name."
+        },
+        "deviceModel": {
+          "type": "string",
+          "description": "Hardware model descriptor."
+        },
+        "transportMode": {
+          "type": "string",
+          "enum": ["CLOUD_AND_P2P", "WIFI_DIRECT", "CLOUD_ONLY"],
+          "description": "Supported transport capabilities."
+        },
+        "ipAddress": {
+          "type": "string",
+          "description": "Last known local or Wi-Fi Direct IP address."
+        },
+        "online": {
+          "type": "boolean",
+          "description": "Whether the device is currently active."
+        },
+        "syncedFilesCount": {
+          "type": "integer",
+          "description": "Total files synchronized by this device."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "deviceName",
+        "deviceModel",
+        "transportMode",
+        "ipAddress",
+        "online",
+        "syncedFilesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/sync_pairs/{pairId}": {
+      "schema": { "$ref": "#/entities/SyncPair" },
+      "description": "Per-user synchronization folder/file pairs and conflict policies."
+    },
+    "/users/{userId}/cloud_files/{fileId}": {
+      "schema": { "$ref": "#/entities/CloudSyncFile" },
+      "description": "Per-user synchronized file index, modification timestamps, hashes, and payload previews."
+    },
+    "/users/{userId}/sync_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CloudSyncLog" },
+      "description": "Per-user synchronization audit log entries."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/SyncDevice" },
+      "description": "Per-user registered devices for multi-device Cloud and Wi-Fi Direct sync."
+    }
+  }
+}

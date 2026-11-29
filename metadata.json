@@ -1,0 +1,6 @@
+{
+  "name": "SyncPulse",
+  "description": "Multi-device file and folder synchronization app with keep-most-recent conflict resolution, Wi-Fi Direct peer-to-peer transfer, cloud integration, and detailed audit logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

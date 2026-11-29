@@ -1,0 +1,223 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSyncPair(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.localUri is string && data.localUri.size() >= 1 && data.localUri.size() <= 500 &&
+             data.targetType is string && data.targetType in ['CLOUD', 'WIFI_DIRECT', 'HYBRID'] &&
+             data.conflictPolicy is string && data.conflictPolicy in ['KEEP_MOST_RECENT', 'SOURCE_WINS', 'KEEP_BOTH'] &&
+             data.syncDirection is string && data.syncDirection in ['TWO_WAY', 'UPLOAD_ONLY', 'DOWNLOAD_ONLY'] &&
+             data.autoSync is bool &&
+             data.includeSubfolders is bool &&
+             data.fileCount is int && data.fileCount >= 0 &&
+             data.totalBytes is int && data.totalBytes >= 0 &&
+             data.lastSyncStatus is string && data.lastSyncStatus in ['IDLE', 'SYNCING', 'SYNCED', 'CONFLICT_RESOLVED', 'ERROR'] &&
+             data.lastSyncedDeviceName is string && data.lastSyncedDeviceName.size() <= 100 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudSyncFile(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.pairId is string && data.pairId.size() >= 1 && data.pairId.size() <= 128 &&
+             data.relativePath is string && data.relativePath.size() >= 1 && data.relativePath.size() <= 400 &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 &&
+             data.lastModifiedEpochMs is int && data.lastModifiedEpochMs >= 0 &&
+             data.sha256Hash is string && data.sha256Hash.size() >= 1 && data.sha256Hash.size() <= 128 &&
+             data.sourceDeviceId is string && data.sourceDeviceId.size() >= 1 && data.sourceDeviceId.size() <= 128 &&
+             data.sourceDeviceName is string && data.sourceDeviceName.size() >= 1 && data.sourceDeviceName.size() <= 100 &&
+             data.contentPreview is string && data.contentPreview.size() <= 65536 &&
+             data.version is int && data.version >= 1 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudSyncLog(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.pairId is string && data.pairId.size() <= 128 &&
+             data.pairName is string && data.pairName.size() >= 1 && data.pairName.size() <= 100 &&
+             data.level is string && data.level in ['INFO', 'SUCCESS', 'CONFLICT', 'WARN', 'ERROR'] &&
+             data.transport is string && data.transport in ['CLOUD', 'WIFI_DIRECT', 'LOCAL_ENGINE'] &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+             data.fileName is string && data.fileName.size() <= 250 &&
+             data.details is string && data.details.size() >= 1 && data.details.size() <= 1000 &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+             data.bytesTransferred is int && data.bytesTransferred >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSyncDevice(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+             data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 100 &&
+             data.transportMode is string && data.transportMode in ['CLOUD_AND_P2P', 'WIFI_DIRECT', 'CLOUD_ONLY'] &&
+             data.ipAddress is string && data.ipAddress.size() <= 64 &&
+             data.online is bool &&
+             data.syncedFilesCount is int && data.syncedFilesCount >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/sync_pairs/{pairId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(pairId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(pairId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'localUri', 'targetType', 'conflictPolicy',
+                         'syncDirection', 'autoSync', 'includeSubfolders', 'fileCount',
+                         'totalBytes', 'lastSyncStatus', 'lastSyncedDeviceName',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'localUri', 'targetType', 'conflictPolicy',
+                         'syncDirection', 'autoSync', 'includeSubfolders', 'fileCount',
+                         'totalBytes', 'lastSyncStatus', 'lastSyncedDeviceName',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidSyncPair(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(pairId) &&
+                       isValidSyncPair(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'localUri', 'targetType', 'conflictPolicy',
+                         'syncDirection', 'autoSync', 'includeSubfolders', 'fileCount',
+                         'totalBytes', 'lastSyncStatus', 'lastSyncedDeviceName', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(pairId);
+    }
+
+    match /users/{userId}/cloud_files/{fileId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(fileId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'pairId', 'relativePath', 'fileName', 'mimeType',
+                         'sizeBytes', 'lastModifiedEpochMs', 'sha256Hash', 'sourceDeviceId',
+                         'sourceDeviceName', 'contentPreview', 'version', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'pairId', 'relativePath', 'fileName', 'mimeType',
+                         'sizeBytes', 'lastModifiedEpochMs', 'sha256Hash', 'sourceDeviceId',
+                         'sourceDeviceName', 'contentPreview', 'version', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCloudSyncFile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(fileId) &&
+                       isValidCloudSyncFile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'pairId', 'relativePath', 'fileName', 'mimeType',
+                         'sizeBytes', 'lastModifiedEpochMs', 'sha256Hash', 'sourceDeviceId',
+                         'sourceDeviceName', 'contentPreview', 'version', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+    }
+
+    match /users/{userId}/sync_logs/{logId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(logId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(logId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'pairId', 'pairName', 'level', 'transport',
+                         'action', 'fileName', 'details', 'deviceName',
+                         'bytesTransferred', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'pairId', 'pairName', 'level', 'transport',
+                         'action', 'fileName', 'details', 'deviceName',
+                         'bytesTransferred', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCloudSyncLog(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(logId) &&
+                       isValidCloudSyncLog(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'level', 'details', 'bytesTransferred', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(logId);
+    }
+
+    match /users/{userId}/devices/{deviceId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(deviceId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(deviceId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'deviceName', 'deviceModel', 'transportMode',
+                         'ipAddress', 'online', 'syncedFilesCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'deviceName', 'deviceModel', 'transportMode',
+                         'ipAddress', 'online', 'syncedFilesCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidSyncDevice(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(deviceId) &&
+                       isValidSyncDevice(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'deviceModel', 'transportMode',
+                         'ipAddress', 'online', 'syncedFilesCount', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(deviceId);
+    }
+  }
+}
