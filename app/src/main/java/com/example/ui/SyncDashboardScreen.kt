@@ -442,22 +442,45 @@ fun SyncPairsDashboardTab(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Tap 'Add Folder' to pick a folder from device storage (such as /storage/emulated/0/spice). SageSaveSync will create and keep the exact same folder path in sync on all your signed-in devices.",
+                                    text = "Everything inside your FileJump 'SageSaveSync' folder is mirrored 1:1 with Internal Storage (/storage/emulated/0/...).\n\n• On your 1st device: Tap 'Select Folder to Sync' to upload a folder (e.g. DOS Games or Android/data/com.game).\n• On your 2nd device: Enter your FileJump API Key in Settings and tap 'Sync All Folders' above—it will automatically discover and download every folder from FileJump!",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Button(
-                                    onClick = { showAddPairDialog = true },
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.testTag("empty_choose_folder_button")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CreateNewFolder,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Select Folder to Sync")
+                                    Button(
+                                        onClick = { showAddPairDialog = true },
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("empty_choose_folder_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CreateNewFolder,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Select Folder to Sync")
+                                    }
+
+                                    if (fileJumpStatus.hasToken) {
+                                        OutlinedButton(
+                                            onClick = onSyncAllNow,
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.CloudDone,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Pull from FileJump")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -766,17 +789,19 @@ fun AddSyncPairDialog(
 ) {
     val context = LocalContext.current
     val baseStorage = remember { fileEngine.getPrimaryExternalStoragePath() }
-    var pairName by remember { mutableStateOf("spice") }
-    var targetPath by remember { mutableStateOf("$baseStorage/spice") }
+    var relativeFolderInput by remember { mutableStateOf("DOS Games") }
+    var targetPath by remember { mutableStateOf("$baseStorage/DOS Games") }
     var selectedTargetType by remember { mutableStateOf(SyncTargetType.HYBRID) }
     var selectedPolicy by remember { mutableStateOf(ConflictPolicy.KEEP_MOST_RECENT) }
     var selectedDirection by remember { mutableStateOf(SyncDirection.TWO_WAY) }
     var autoSync by remember { mutableStateOf(true) }
     var includeSubfolders by remember { mutableStateOf(true) }
     var storageDirs by remember { mutableStateOf<List<File>>(emptyList()) }
+    var androidDataDirs by remember { mutableStateOf<List<File>>(emptyList()) }
 
     LaunchedEffect(baseStorage) {
         storageDirs = fileEngine.listStorageDirectories(baseStorage)
+        androidDataDirs = fileEngine.listStorageDirectories("$baseStorage/Android/data")
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -789,9 +814,9 @@ fun AddSyncPairDialog(
             } catch (_: Exception) {
             }
             val canonical = fileEngine.resolveToCanonicalStoragePath(uri.toString())
+            fileEngine.rememberSafTreeUriForPath(canonical, uri)
             targetPath = canonical
-            val folderName = canonical.substringAfterLast('/').ifBlank { "SyncedFolder" }
-            pairName = folderName
+            relativeFolderInput = fileEngine.extractRelativeStoragePath(canonical)
         }
     }
 
@@ -799,7 +824,7 @@ fun AddSyncPairDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Add Folder to Keep in Sync",
+                text = "Add Folder to Mirror in /SageSaveSync",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -809,14 +834,13 @@ fun AddSyncPairDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
-                    value = pairName,
-                    onValueChange = { newName ->
-                        pairName = newName
-                        if (targetPath.startsWith(baseStorage)) {
-                            targetPath = "$baseStorage/${newName.trim().trimStart('/')}"
-                        }
+                    value = relativeFolderInput,
+                    onValueChange = { newRel ->
+                        val cleaned = newRel.trimStart('/')
+                        relativeFolderInput = cleaned
+                        targetPath = "$baseStorage/$cleaned"
                     },
-                    label = { Text("Folder Name (e.g. spice)") },
+                    label = { Text("Relative Path in SageSaveSync (e.g. DOS Games or Android/data/com.app)") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -827,12 +851,17 @@ fun AddSyncPairDialog(
                     value = targetPath,
                     onValueChange = {
                         targetPath = it
-                        val lastSeg = it.trimEnd('/').substringAfterLast('/')
-                        if (lastSeg.isNotBlank()) pairName = lastSeg
+                        relativeFolderInput = fileEngine.extractRelativeStoragePath(it)
                     },
-                    label = { Text("Exact Shared Storage Path (Used on All Devices)") },
+                    label = { Text("Internal Storage Path (Mirrored on All Devices)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "FileJump Path: /SageSaveSync/${relativeFolderInput.trim('/')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldSync
                 )
 
                 OutlinedButton(
@@ -851,28 +880,57 @@ fun AddSyncPairDialog(
                     Text("Browse Folder via System Picker")
                 }
 
-                if (storageDirs.isNotEmpty()) {
-                    Text(
-                        text = "Or tap an existing folder in $baseStorage:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                // Quick presets for standard folders & Android/data/<package>
+                Text(
+                    text = "Quick Path Presets or Existing Internal Storage Folders:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = relativeFolderInput.equals("DOS Games", ignoreCase = true),
+                        onClick = {
+                            relativeFolderInput = "DOS Games"
+                            targetPath = "$baseStorage/DOS Games"
+                        },
+                        label = { Text("DOS Games") }
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        storageDirs.take(20).forEach { dir ->
-                            FilterChip(
-                                selected = targetPath == dir.absolutePath,
-                                onClick = {
-                                    targetPath = dir.absolutePath
-                                    pairName = dir.name
-                                },
-                                label = { Text(dir.name) }
-                            )
-                        }
+                    FilterChip(
+                        selected = relativeFolderInput.startsWith("Android/data/", ignoreCase = true),
+                        onClick = {
+                            if (!relativeFolderInput.startsWith("Android/data/", ignoreCase = true)) {
+                                relativeFolderInput = "Android/data/com.something.something"
+                                targetPath = "$baseStorage/Android/data/com.something.something"
+                            }
+                        },
+                        label = { Text("Android/data/...") }
+                    )
+                    storageDirs.take(20).forEach { dir ->
+                        val rel = fileEngine.extractRelativeStoragePath(dir.absolutePath)
+                        FilterChip(
+                            selected = targetPath == dir.absolutePath,
+                            onClick = {
+                                targetPath = dir.absolutePath
+                                relativeFolderInput = rel
+                            },
+                            label = { Text(dir.name) }
+                        )
+                    }
+                    androidDataDirs.take(15).forEach { pkgDir ->
+                        val rel = "Android/data/${pkgDir.name}"
+                        FilterChip(
+                            selected = relativeFolderInput.equals(rel, ignoreCase = true),
+                            onClick = {
+                                relativeFolderInput = rel
+                                targetPath = "$baseStorage/$rel"
+                            },
+                            label = { Text(rel) }
+                        )
                     }
                 }
 
@@ -907,10 +965,12 @@ fun AddSyncPairDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val cleanPath = fileEngine.resolveToCanonicalStoragePath(targetPath)
-                    val cleanName = pairName.ifBlank { cleanPath.substringAfterLast('/').ifBlank { "SyncFolder" } }
+                    val cleanRel = fileEngine.extractRelativeStoragePath(
+                        if (targetPath.isNotBlank()) targetPath else relativeFolderInput
+                    )
+                    val cleanPath = fileEngine.resolveRelativePathToLocalStorage(cleanRel)
                     onConfirm(
-                        cleanName,
+                        cleanRel,
                         cleanPath,
                         selectedTargetType,
                         selectedPolicy,

@@ -164,6 +164,83 @@ class WifiDirectAndFileEngine(private val context: Context) {
     }
 
     /**
+     * Converts any local storage path (e.g. `/storage/emulated/0/DOS Games` or
+     * `/storage/emulated/0/Android/data/com.something.something`) or SAF URI into its exact
+     * relative path from Internal Storage root (`DOS Games` or `Android/data/com.something.something`).
+     * This exact relative path is mirrored 1:1 under `SageSaveSync/<relativeRootPath>` on FileJump!
+     */
+    fun extractRelativeStoragePath(uriOrPath: String): String {
+        val canonical = resolveToCanonicalStoragePath(uriOrPath).replace("\\", "/").trimEnd('/')
+        val base = getPrimaryExternalStoragePath().replace("\\", "/").trimEnd('/')
+        val rel = when {
+            canonical.startsWith("$base/", ignoreCase = true) -> {
+                canonical.substring(base.length + 1)
+            }
+            canonical.startsWith("/storage/emulated/0/", ignoreCase = true) -> {
+                canonical.removePrefix("/storage/emulated/0/")
+            }
+            canonical.startsWith("/sdcard/", ignoreCase = true) -> {
+                canonical.removePrefix("/sdcard/")
+            }
+            else -> {
+                canonical.trimStart('/')
+            }
+        }.trim('/')
+
+        // Normalize Android/Data casing to standard Android/data
+        return if (rel.startsWith("Android/Data/", ignoreCase = true)) {
+            "Android/data/" + rel.substring("Android/Data/".length)
+        } else if (rel.equals("Android/Data", ignoreCase = true)) {
+            "Android/data"
+        } else {
+            rel.ifBlank { "SyncedFolder" }
+        }
+    }
+
+    /**
+     * Converts a FileJump relative path (such as `DOS Games` or `Android/data/com.something.something`)
+     * into the exact local Internal Storage path on this device (`/storage/emulated/0/DOS Games`).
+     */
+    fun resolveRelativePathToLocalStorage(relativeRootPath: String): String {
+        val base = getPrimaryExternalStoragePath().trimEnd('/')
+        val cleanRel = extractRelativeStoragePath(relativeRootPath)
+        return "$base/$cleanRel"
+    }
+
+    /**
+     * Deterministic pair ID based on the normalized relative path from Internal Storage
+     * so Device 1 and Device 2 always map the same folder (`DOS Games` or `Android/data/com.foo`)
+     * to the exact same pair ID.
+     */
+    fun buildCanonicalPairId(relativeRootPath: String): String {
+        val cleanRel = extractRelativeStoragePath(relativeRootPath)
+        val slug = cleanRel.lowercase().replace(Regex("[^a-z0-9/]"), "_").replace("/", "__")
+        return "pair_$slug"
+    }
+
+    /**
+     * Remembers a granted SAF DocumentTree URI for a given canonical path (especially useful for
+     * `/storage/emulated/0/Android/data/<package>` on Android 11+ where direct java.io.File writes
+     * may be blocked by the OS).
+     */
+    fun rememberSafTreeUriForPath(canonicalOrRelativePath: String, treeUri: Uri) {
+        val rel = extractRelativeStoragePath(canonicalOrRelativePath).lowercase()
+        val prefs = appContext.getSharedPreferences("sagesavesync_saf_trees", Context.MODE_PRIVATE)
+        prefs.edit().putString("saf_tree_$rel", treeUri.toString()).apply()
+    }
+
+    fun getRememberedSafTreeUriForPath(canonicalOrRelativePath: String): Uri? {
+        val rel = extractRelativeStoragePath(canonicalOrRelativePath).lowercase()
+        val prefs = appContext.getSharedPreferences("sagesavesync_saf_trees", Context.MODE_PRIVATE)
+        val saved = prefs.getString("saf_tree_$rel", null) ?: return null
+        return try {
+            Uri.parse(saved)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Lists subdirectories inside a given storage directory (e.g., /storage/emulated/0)
      * for the built-in Direct Path Folder Browser.
      */
@@ -217,9 +294,10 @@ class WifiDirectAndFileEngine(private val context: Context) {
     ): List<ScannedFileItem> = withContext(Dispatchers.IO) {
         val canonicalPath = resolveToCanonicalStoragePath(localUriOrPath)
         val canonicalFile = File(canonicalPath)
+        val rememberedSafUri = getRememberedSafTreeUriForPath(canonicalPath)
 
         when {
-            canonicalFile.exists() && canonicalFile.isDirectory -> {
+            canonicalFile.exists() && canonicalFile.isDirectory && canonicalFile.listFiles() != null -> {
                 scanLocalDirectory(canonicalFile, canonicalFile, includeSubfolders)
             }
             canonicalFile.exists() && canonicalFile.isFile -> {
@@ -227,11 +305,15 @@ class WifiDirectAndFileEngine(private val context: Context) {
             }
             localUriOrPath.startsWith("content://") -> {
                 val uri = Uri.parse(localUriOrPath)
+                rememberSafTreeUriForPath(canonicalPath, uri)
                 if (DocumentsContract.isDocumentUri(appContext, uri) && !isTreeUri(uri)) {
                     scanSingleSafDocument(uri)?.let { listOf(it) } ?: emptyList()
                 } else {
                     scanSafDocumentTree(uri, includeSubfolders)
                 }
+            }
+            rememberedSafUri != null -> {
+                scanSafDocumentTree(rememberedSafUri, includeSubfolders)
             }
             else -> {
                 // Directory doesn't exist yet on this target device — create it so incoming files can land here!
@@ -469,17 +551,71 @@ class WifiDirectAndFileEngine(private val context: Context) {
         val canonicalBase = resolveToCanonicalStoragePath(pairLocalUriOrPath)
         val rootDir = File(canonicalBase)
         val isDir = mimeType == FOLDER_MIME_TYPE
+        val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
 
         try {
             if (!rootDir.exists()) {
                 rootDir.mkdirs()
             }
-            val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
             val targetFile = File(rootDir, cleanRelPath)
 
             if (isDir) {
-                targetFile.mkdirs()
+                if (targetFile.exists() || targetFile.mkdirs()) {
+                    targetFile.setLastModified(targetLastModifiedEpochMs)
+                    return@withContext ScannedFileItem(
+                        relativePath = cleanRelPath,
+                        fileName = fileName,
+                        mimeType = FOLDER_MIME_TYPE,
+                        sizeBytes = 0L,
+                        lastModifiedEpochMs = targetLastModifiedEpochMs,
+                        sha256Hash = "DIR_${cleanRelPath.hashCode()}",
+                        localUriOrPath = targetFile.absolutePath,
+                        contentPreview = "$FOLDER_PAYLOAD_PREFIX$cleanRelPath",
+                        isDirectory = true,
+                        rawBytes = ByteArray(0)
+                    )
+                }
+            } else {
+                targetFile.parentFile?.mkdirs()
+                targetFile.writeBytes(rawBytes)
                 targetFile.setLastModified(targetLastModifiedEpochMs)
+                return@withContext scanLocalFile(targetFile, rootDir)
+            }
+        } catch (directError: Exception) {
+            Log.w("FileEngine", "Direct File write to $canonicalBase/$cleanRelPath failed (${directError.message}), trying SAF/fallback")
+        }
+
+        // 2. If a SAF DocumentTree URI was granted for this path (e.g., Android/data/<package>), write via DocumentsContract
+        val safTreeUri = if (pairLocalUriOrPath.startsWith("content://")) {
+            Uri.parse(pairLocalUriOrPath)
+        } else {
+            getRememberedSafTreeUriForPath(canonicalBase)
+        }
+        if (safTreeUri != null) {
+            val safWritten = writeViaSafDocumentTree(
+                treeUri = safTreeUri,
+                canonicalBase = canonicalBase,
+                cleanRelPath = cleanRelPath,
+                fileName = fileName,
+                mimeType = mimeType,
+                isDir = isDir,
+                rawBytes = rawBytes,
+                targetLastModifiedEpochMs = targetLastModifiedEpochMs
+            )
+            if (safWritten != null) return@withContext safWritten
+        }
+
+        // 3. Fallback to app external files or internal workspace if user hasn't toggled All Files Access yet
+        try {
+            val relRoot = extractRelativeStoragePath(canonicalBase)
+            val fallbackRoot = File(
+                appContext.getExternalFilesDir(null) ?: getWorkspaceRootDir(),
+                relRoot
+            )
+            fallbackRoot.mkdirs()
+            val targetFile = File(fallbackRoot, cleanRelPath)
+            if (isDir) {
+                targetFile.mkdirs()
                 return@withContext ScannedFileItem(
                     relativePath = cleanRelPath,
                     fileName = fileName,
@@ -496,44 +632,114 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 targetFile.parentFile?.mkdirs()
                 targetFile.writeBytes(rawBytes)
                 targetFile.setLastModified(targetLastModifiedEpochMs)
-                return@withContext scanLocalFile(targetFile, rootDir)
+                return@withContext scanLocalFile(targetFile, fallbackRoot)
             }
-        } catch (directError: Exception) {
-            Log.w("FileEngine", "Direct File write to $canonicalBase/$relativePath failed (${directError.message}), trying fallback")
-            // Fallback to app external files or internal workspace if user hasn't toggled All Files Access yet
-            try {
-                val fallbackRoot = File(
-                    appContext.getExternalFilesDir(null) ?: getWorkspaceRootDir(),
-                    canonicalBase.substringAfterLast('/').ifBlank { "synced_folder" }
-                )
-                fallbackRoot.mkdirs()
-                val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
-                val targetFile = File(fallbackRoot, cleanRelPath)
-                if (isDir) {
-                    targetFile.mkdirs()
-                    return@withContext ScannedFileItem(
-                        relativePath = cleanRelPath,
-                        fileName = fileName,
-                        mimeType = FOLDER_MIME_TYPE,
-                        sizeBytes = 0L,
-                        lastModifiedEpochMs = targetLastModifiedEpochMs,
-                        sha256Hash = "DIR_${cleanRelPath.hashCode()}",
-                        localUriOrPath = targetFile.absolutePath,
-                        contentPreview = "$FOLDER_PAYLOAD_PREFIX$cleanRelPath",
-                        isDirectory = true,
-                        rawBytes = ByteArray(0)
-                    )
-                } else {
-                    targetFile.parentFile?.mkdirs()
-                    targetFile.writeBytes(rawBytes)
-                    targetFile.setLastModified(targetLastModifiedEpochMs)
-                    return@withContext scanLocalFile(targetFile, fallbackRoot)
-                }
-            } catch (e2: Exception) {
-                Log.e("FileEngine", "Fallback write also failed for $relativePath", e2)
-                return@withContext null
-            }
+        } catch (e2: Exception) {
+            Log.e("FileEngine", "Fallback write also failed for $relativePath", e2)
+            return@withContext null
         }
+    }
+
+    private fun writeViaSafDocumentTree(
+        treeUri: Uri,
+        canonicalBase: String,
+        cleanRelPath: String,
+        fileName: String,
+        mimeType: String,
+        isDir: Boolean,
+        rawBytes: ByteArray,
+        targetLastModifiedEpochMs: Long
+    ): ScannedFileItem? {
+        return try {
+            val resolver = appContext.contentResolver
+            var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val segments = cleanRelPath.split("/").filter { it.isNotBlank() }
+            if (segments.isEmpty()) return null
+
+            val folderSegments = if (isDir) segments else segments.dropLast(1)
+            for (folderName in folderSegments) {
+                val existingChildId = findSafChildDocId(treeUri, currentDocId, folderName)
+                currentDocId = if (existingChildId != null) {
+                    existingChildId
+                } else {
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
+                    val createdDirUri = DocumentsContract.createDocument(
+                        resolver,
+                        parentDocUri,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        folderName
+                    ) ?: return null
+                    DocumentsContract.getDocumentId(createdDirUri)
+                }
+            }
+
+            if (isDir) {
+                return ScannedFileItem(
+                    relativePath = cleanRelPath,
+                    fileName = fileName,
+                    mimeType = FOLDER_MIME_TYPE,
+                    sizeBytes = 0L,
+                    lastModifiedEpochMs = targetLastModifiedEpochMs,
+                    sha256Hash = "DIR_${cleanRelPath.hashCode()}",
+                    localUriOrPath = "$canonicalBase/$cleanRelPath",
+                    contentPreview = "$FOLDER_PAYLOAD_PREFIX$cleanRelPath",
+                    isDirectory = true,
+                    rawBytes = ByteArray(0)
+                )
+            }
+
+            val leafName = segments.last()
+            val existingFileId = findSafChildDocId(treeUri, currentDocId, leafName)
+            val targetFileUri = if (existingFileId != null) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFileId)
+            } else {
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
+                DocumentsContract.createDocument(resolver, parentDocUri, mimeType, leafName) ?: return null
+            }
+
+            resolver.openOutputStream(targetFileUri, "wt")?.use { out ->
+                out.write(rawBytes)
+            }
+
+            ScannedFileItem(
+                relativePath = cleanRelPath,
+                fileName = fileName,
+                mimeType = mimeType,
+                sizeBytes = rawBytes.size.toLong(),
+                lastModifiedEpochMs = targetLastModifiedEpochMs,
+                sha256Hash = computeSha256(rawBytes),
+                localUriOrPath = "$canonicalBase/$cleanRelPath",
+                contentPreview = encodePayloadEnvelope(rawBytes),
+                isDirectory = false,
+                rawBytes = rawBytes
+            )
+        } catch (e: Exception) {
+            Log.w("FileEngine", "SAF tree write failed for $cleanRelPath: ${e.message}")
+            null
+        }
+    }
+
+    private fun findSafChildDocId(treeUri: Uri, parentDocId: String, targetName: String): String? {
+        val resolver = appContext.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        )
+        try {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    if (name.equals(targetName, ignoreCase = true)) {
+                        return cursor.getString(idCol)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
     }
 
     /**

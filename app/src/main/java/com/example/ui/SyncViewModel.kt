@@ -256,7 +256,9 @@ class SyncViewModel(
     /**
      * Saves the FileJump API Token entered in the in-app Settings dialog, verifies the
      * connection against `https://filejump.com/api/v1/folders`, creates `/SageSaveSync`,
-     * and pulls any existing folders/files from FileJump.
+     * crawls the entire `/SageSaveSync` folder tree on FileJump, and automatically creates
+     * and downloads every discovered folder (like `DOS Games` or `Android/data/com.something.something`)
+     * to `/storage/emulated/0/<relativePath>`.
      */
     fun saveAndTestFileJumpSettings(apiToken: String, syncAcrossDevices: Boolean = true) {
         viewModelScope.launch {
@@ -274,11 +276,15 @@ class SyncViewModel(
                     transport = "CLOUD",
                     action = "FILEJUMP_CONNECTED",
                     fileName = "/${FileJumpClient.ROOT_FOLDER_NAME}",
-                    details = "Connected to FileJump REST API v1 and verified root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId).",
+                    details = "Connected to FileJump REST API v1 and verified root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId). Scanning remote folders...",
                     bytesTransferred = 0L
                 )
-                _bannerNotice.value = "Connected to FileJump! Root folder '/SageSaveSync' (ID #$rootId) is ready."
-                fileJumpClient.pullManifestFromFileJump()
+                _bannerNotice.value = "Connected to FileJump (/SageSaveSync #$rootId)! Discovering remote folders & files..."
+                val pullRes = fileJumpClient.pullManifestFromFileJump()
+                val discoveredCount = pullRes.getOrNull()?.pairs?.size ?: 0
+                if (discoveredCount > 0) {
+                    _bannerNotice.value = "Discovered $discoveredCount folder(s) in FileJump /SageSaveSync! Downloading to Internal Storage..."
+                }
                 syncAllPairsNow()
             }.onFailure { err ->
                 recordAuditLog(
@@ -322,7 +328,18 @@ class SyncViewModel(
         includeSubfolders: Boolean
     ) {
         viewModelScope.launch {
-            val canonicalPath = fileEngine.resolveToCanonicalStoragePath(localUriOrPath)
+            // Pull latest FileJump tree first so if the folder already exists in /SageSaveSync on FileJump,
+            // we merge with its remote files instead of overwriting or ignoring them!
+            if (fileJumpClient.getApiToken().isNotBlank()) {
+                fileJumpClient.pullManifestFromFileJump()
+            }
+
+            // Always normalize to the exact relative path from Internal Storage root (/storage/emulated/0/)
+            // e.g. "DOS Games" or "Android/data/com.something.something"
+            val relativeRootPath = fileEngine.extractRelativeStoragePath(
+                if (localUriOrPath.isNotBlank()) localUriOrPath else name
+            )
+            val canonicalPath = fileEngine.resolveRelativePathToLocalStorage(relativeRootPath)
             val targetDir = File(canonicalPath)
             if (!targetDir.exists()) {
                 try {
@@ -331,15 +348,13 @@ class SyncViewModel(
                 }
             }
 
-            // Use deterministic pair ID by folder name so both devices map the same folder name cleanly
-            val cleanSlug = name.lowercase().replace(Regex("[^a-z0-9]"), "_").take(32).ifBlank { "folder" }
-            val pairId = "pair_$cleanSlug"
+            val pairId = fileEngine.buildCanonicalPairId(relativeRootPath)
             val scanned = fileEngine.scanSyncTarget(canonicalPath, includeSubfolders)
             val totalBytes = scanned.sumOf { it.sizeBytes }
 
             val createdPair = SyncPair(
                 id = pairId,
-                name = name,
+                name = relativeRootPath,
                 localUri = canonicalPath,
                 targetType = targetType.name,
                 conflictPolicy = conflictPolicy.name,
@@ -360,15 +375,15 @@ class SyncViewModel(
 
             recordAuditLog(
                 pairId = pairId,
-                pairName = name,
+                pairName = relativeRootPath,
                 level = "INFO",
                 transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
                 action = "FOLDER_PAIR_ADDED",
                 fileName = canonicalPath,
-                details = "Configured sync folder '$name' at path '$canonicalPath' (${scanned.size} items, ${formatBytes(totalBytes)}) for FileJump (/SageSaveSync/$name) & ${conflictPolicy.label}.",
+                details = "Configured 1:1 mirror between Internal Storage '$canonicalPath' and FileJump '/SageSaveSync/$relativeRootPath' (${scanned.size} local items, ${formatBytes(totalBytes)}) using ${conflictPolicy.label}.",
                 bytesTransferred = 0L
             )
-            _bannerNotice.value = "Added '$name' ($canonicalPath) • Syncing with FileJump (/SageSaveSync/$name)..."
+            _bannerNotice.value = "Syncing '$canonicalPath' ↔ FileJump '/SageSaveSync/$relativeRootPath'..."
             executeSyncForPair(createdPair)
         }
     }
@@ -448,14 +463,23 @@ class SyncViewModel(
     fun syncAllPairsNow() {
         viewModelScope.launch {
             if (fileJumpClient.getApiToken().isNotBlank()) {
+                _transferProgress.value = ActiveTransferProgress(
+                    isSyncing = true,
+                    currentPairName = "FileJump /SageSaveSync",
+                    currentFileName = "Scanning /SageSaveSync on FileJump...",
+                    processedFiles = 0,
+                    totalFiles = 1,
+                    statusMessage = "Discovering folders & files in FileJump /SageSaveSync..."
+                )
                 fileJumpClient.pullManifestFromFileJump()
             }
-            val pairs = (syncPairsState.value as? UiState.Success)?.data.orEmpty()
+            val pairs = fileJumpClient.manifestState.value.pairs
             if (pairs.isEmpty()) {
+                _transferProgress.value = ActiveTransferProgress(isSyncing = false)
                 _bannerNotice.value = if (fileJumpClient.getApiToken().isBlank()) {
                     "Enter your FileJump API Token in Settings, or tap 'Add Folder' to select a folder."
                 } else {
-                    "No sync folders configured yet. Tap 'Add Folder' to pick a folder."
+                    "No folders found in FileJump '/SageSaveSync' yet. Tap 'Add Folder' on your source device to upload a folder."
                 }
                 return@launch
             }
@@ -580,7 +604,7 @@ class SyncViewModel(
                 // Case 2: Present remotely in FileJump, missing locally on THIS device -> Download & create at exact same path!
                 localFile == null && remoteFile != null -> {
                     if (direction != SyncDirection.UPLOAD_ONLY) {
-                        val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
+                        val rawBytes = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
                         val written = fileEngine.writeLocalFileOrDirectory(
                             pairLocalUriOrPath = canonicalPath,
                             relativePath = remoteFile.relativePath,
@@ -590,9 +614,20 @@ class SyncViewModel(
                             targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                         )
                         if (written != null) {
-                            lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
+                            // If remoteFile was discovered directly from FileJump tree with asynthetic FJ_ hash,
+                            // update the manifest with its true SHA-256 hash so subsequent checks know it matches!
+                            val resolvedHash = if (remoteFile.sha256Hash.startsWith("FJ_") && !written.isDirectory) {
+                                written.sha256Hash
+                            } else {
+                                remoteFile.sha256Hash
+                            }
+                            updatedFilesForPair[relPath] = remoteFile.copy(
+                                sha256Hash = resolvedHash,
+                                sizeBytes = if (written.sizeBytes > 0L) written.sizeBytes else remoteFile.sizeBytes
+                            )
+                            lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = resolvedHash
                             downloadedCount++
-                            bytesMoved += remoteFile.sizeBytes
+                            bytesMoved += rawBytes.size.toLong()
                             cacheWatchedFileLocally(pair.id, written, remoteFile.sourceDeviceName)
                             val isDir = remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE
                             val fjId = remoteFile.fileJumpId.ifBlank {
@@ -609,7 +644,7 @@ class SyncViewModel(
                                 details = if (isDir) {
                                     "Created subfolder '${written.localUriOrPath}' on $currentDeviceName to mirror ${remoteFile.sourceDeviceName}."
                                 } else {
-                                    "Downloaded '${written.localUriOrPath}' (${formatBytes(rawBytes.size.toLong())}, SHA-256: ${remoteFile.sha256Hash.take(12)}…) from $sourceStorage (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
+                                    "Downloaded '${written.localUriOrPath}' (${formatBytes(rawBytes.size.toLong())}, SHA-256: ${resolvedHash.take(12)}…) from $sourceStorage (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
                                 },
                                 bytesTransferred = rawBytes.size.toLong()
                             )
@@ -619,10 +654,22 @@ class SyncViewModel(
 
                 // Case 3: Exists both locally and remotely -> Compare SHA-256 & Apply Keep-Most-Recent!
                 localFile != null && remoteFile != null -> {
-                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
+                    // If remoteFile has a synthetic FJ_ hash from direct folder crawling and the sizes match,
+                    // adopt the local SHA-256 if timestamps match within 2 seconds
+                    val effectiveRemoteHash = if (
+                        remoteFile.sha256Hash.startsWith("FJ_") &&
+                        remoteFile.sizeBytes == localFile.sizeBytes &&
+                        kotlin.math.abs(remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) <= 2_000L
+                    ) {
+                        localFile.sha256Hash
+                    } else {
+                        remoteFile.sha256Hash
+                    }
+
+                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = effectiveRemoteHash
                     val remoteHasFileJumpId = remoteFile.fileJumpId.isNotBlank() ||
                         fileEngine.extractFileJumpId(remoteFile.contentPreview).isNotBlank()
-                    if (!localFile.isDirectory && isFileJumpActive && !remoteHasFileJumpId && localFile.sha256Hash == remoteFile.sha256Hash) {
+                    if (!localFile.isDirectory && isFileJumpActive && !remoteHasFileJumpId && localFile.sha256Hash == effectiveRemoteHash) {
                         val (mirrored, _) = uploadLocalItemToFileJump(
                             pairFolderName = pair.name,
                             pairId = pair.id,
@@ -633,8 +680,11 @@ class SyncViewModel(
                         updatedFilesForPair[relPath] = mirrored
                     }
 
-                    if (localFile.isDirectory || localFile.sha256Hash == remoteFile.sha256Hash) {
+                    if (localFile.isDirectory || localFile.sha256Hash == effectiveRemoteHash) {
                         unchangedCount++
+                        if (remoteFile.sha256Hash != effectiveRemoteHash) {
+                            updatedFilesForPair[relPath] = remoteFile.copy(sha256Hash = effectiveRemoteHash)
+                        }
                         cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
                     } else {
                         when (policy) {
@@ -666,7 +716,7 @@ class SyncViewModel(
                                     )
                                 } else {
                                     val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
+                                    val rawBytes = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
                                     val updatedLocal = fileEngine.writeLocalFileOrDirectory(
                                         pairLocalUriOrPath = canonicalPath,
                                         relativePath = remoteFile.relativePath,
@@ -675,7 +725,9 @@ class SyncViewModel(
                                         rawBytes = rawBytes,
                                         targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                                     )
-                                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = remoteFile.sha256Hash
+                                    val resolvedHash = updatedLocal?.sha256Hash ?: remoteFile.sha256Hash
+                                    updatedFilesForPair[relPath] = remoteFile.copy(sha256Hash = resolvedHash)
+                                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = resolvedHash
                                     conflictWinsCount++
                                     downloadedCount++
                                     bytesMoved += rawBytes.size.toLong()
@@ -722,7 +774,7 @@ class SyncViewModel(
 
                             ConflictPolicy.KEEP_BOTH -> {
                                 val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "bak")}"
-                                val rawBytes = downloadRemoteBytesFromFileJump(remoteFile)
+                                val rawBytes = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
                                 fileEngine.writeLocalFileOrDirectory(
                                     pairLocalUriOrPath = canonicalPath,
                                     relativePath = conflictCopyName,
@@ -757,8 +809,8 @@ class SyncViewModel(
         val now = System.currentTimeMillis()
 
         val updatedPair = pair.copy(
-            fileCount = finalScan.size.toLong(),
-            totalBytes = finalBytes,
+            fileCount = maxOf(finalScan.size.toLong(), updatedFilesForPair.size.toLong()),
+            totalBytes = maxOf(finalBytes, updatedFilesForPair.values.sumOf { it.sizeBytes }),
             lastSyncStatus = finalStatus,
             lastSyncedDeviceName = currentDeviceName,
             updatedEpochMs = now
@@ -771,7 +823,7 @@ class SyncViewModel(
             transportMode = "FILEJUMP_AND_P2P",
             ipAddress = fileEngine.resolveLocalIpv4Address(),
             online = true,
-            syncedFilesCount = finalScan.size.toLong(),
+            syncedFilesCount = updatedPair.fileCount,
             updatedEpochMs = now
         )
 
@@ -786,7 +838,7 @@ class SyncViewModel(
             )
         }
 
-        val summary = "Synced '$canonicalPath' via $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $conflictWinsCount conflict(s) resolved."
+        val summary = "Synced '$canonicalPath' ↔ $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $conflictWinsCount conflict(s) resolved."
         _transferProgress.value = ActiveTransferProgress(
             isSyncing = false,
             currentPairName = pair.name,
@@ -877,6 +929,7 @@ class SyncViewModel(
      * Downloads raw binary bytes for a remote file directly from FileJump (`GET /api/v1/files/{id}/download`).
      */
     private suspend fun downloadRemoteBytesFromFileJump(
+        pairFolderName: String,
         remoteFile: CloudSyncFile
     ): ByteArray {
         if (remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
@@ -887,8 +940,13 @@ class SyncViewModel(
         val fileJumpId = remoteFile.fileJumpId.ifBlank {
             fileEngine.extractFileJumpId(remoteFile.contentPreview)
         }
-        if (fileJumpId.isNotBlank() && fileJumpClient.getApiToken().isNotBlank()) {
-            val fjBytes = fileJumpClient.downloadBinaryFile(fileJumpId).getOrNull()
+        if (fileJumpClient.getApiToken().isNotBlank()) {
+            val fjBytes = fileJumpClient.downloadBinaryFile(
+                fileJumpId = fileJumpId,
+                pairFolderName = pairFolderName,
+                relativePath = remoteFile.relativePath,
+                fileName = remoteFile.fileName
+            ).getOrNull()
             if (fjBytes != null && (fjBytes.isNotEmpty() || remoteFile.sizeBytes == 0L)) {
                 return fjBytes
             }

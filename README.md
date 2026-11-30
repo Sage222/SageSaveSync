@@ -1,6 +1,12 @@
 # SageSaveSync — Multi-Device Game Save & App Folder Synchronizer
 
-**SageSaveSync** is a multi-device Android file and folder synchronization APK built with a clean **Google Drive Dark Theme** (`#131314` / `#1E1F20`). It keeps game save folders, app data directories, and user folders synchronized at the **exact same storage path** (`/storage/emulated/0/<folder>`) across multiple Android devices using **FileJump Cloud Storage** (`/SageSaveSync/<FolderName>/<relativePath>`) and **Wi-Fi Direct / Local TCP P2P**.
+**SageSaveSync** is a multi-device Android file and folder synchronization APK built with a clean **Google Drive Dark Theme** (`#131314` / `#1E1F20`). It treats your **`SageSaveSync`** root folder on **FileJump Cloud Storage** as a **1:1 mirror of Android Internal Storage (`/storage/emulated/0/`)** across all your Android devices:
+
+| FileJump Cloud Path | Device 1 & Device 2 Internal Storage Path |
+| :--- | :--- |
+| `SageSaveSync/DOS Games/...` | `/storage/emulated/0/DOS Games/...` |
+| `SageSaveSync/spice/...` | `/storage/emulated/0/spice/...` |
+| `SageSaveSync/Android/data/com.something.something/...` | `/storage/emulated/0/Android/data/com.something.something/...` |
 
 ---
 
@@ -13,27 +19,16 @@ Install the pre-compiled Android APK directly onto each of your Android devices:
 
 ---
 
-## Setting Up Your FileJump API Key (In-App Settings Menu)
+## How to Sync Across Device 1 and Device 2
 
-Your FileJump API token is **never compiled into the APK**. Instead, enter it directly inside the app on each device:
-
-1. Generate an API Access Token from your FileJump web dashboard (**Account Settings → API Access Tokens**).
-2. Open **SageSaveSync** and tap the **Settings (Gear)** icon in the top bar (or tap **Set API Key** on the FileJump status card).
-3. Paste your FileJump API Token and tap **Save & Connect FileJump**.
-4. SageSaveSync connects directly to `https://filejump.com/api/v1/`, verifies or creates the root **`SageSaveSync`** folder on your FileJump drive, and automatically discovers and syncs all configured folder pairs via `/SageSaveSync/.sagesavesync_manifest.json`.
-
----
-
-## Key Capabilities
-
-1. **FileJump Cloud Storage (`/SageSaveSync`):**
-   - Every synced folder pair (for example, `spice` at `/storage/emulated/0/spice`) is stored inside **`/SageSaveSync/spice/...`** on your FileJump account (`POST /api/v1/folders`, `POST /api/v1/files`, `GET /api/v1/files/{id}/download`).
-   - All folder configurations, file SHA-256 hashes, and modification timestamps are stored directly inside `/SageSaveSync/.sagesavesync_manifest.json` on your FileJump drive so any Android device configured with your FileJump API Token automatically syncs the exact same folders without needing any external login or Firebase account.
-2. **First-Boot "Manage All Files" Permission Prompt (`MANAGE_EXTERNAL_STORAGE`):**
-   - On first launch on any Android 11+ device, SageSaveSync prompts you to grant **"Allow management of all files"** (`Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`) so target devices can automatically create folders, subfolders, and download synced files.
-3. **Identical Cross-Device Storage Path (`/storage/emulated/0/<folder>`):**
-   - Whether you pick a folder using the Android folder picker or the built-in `/storage/emulated/0` directory browser, SageSaveSync normalizes it to `/storage/emulated/0/<folder>` and keeps the exact same path synchronized on all devices.
-4. **Keep-Most-Recent Conflict Resolution (`KEEP_MOST_RECENT`):**
-   - Compares last-modified timestamps (`lastModifiedEpochMs`) and SHA-256 content hashes (`sha256Hash`) across devices so the newest game save or file always wins.
-5. **Wi-Fi Direct & Local TCP `:8988` P2P Transfer + Full Audit Logging:**
-   - Transfer folders directly between nearby devices over Wi-Fi Direct / Local LAN TCP sockets and inspect/export every sync event in the **Activity Log** tab.
+1. **Grant "Manage All Files" on Both Devices:**
+   - On first launch on each device, tap **Grant All Files Access** so SageSaveSync has permission to create folders and download files in `/storage/emulated/0/...`.
+2. **Enter Your FileJump API Token in Settings (Never Compiled into the APK):**
+   - Open **SageSaveSync** and tap the **Settings (Gear)** icon in the top bar (or tap **Set API Key** on the FileJump status card).
+   - Paste your FileJump API Bearer Token (from **FileJump → Account Settings → API**) and tap **Save & Connect FileJump**.
+3. **On Device 1 (Adding Folders to Sync):**
+   - Tap **Add Folder** and choose any folder (e.g. `DOS Games`, `spice`, or `Android/data/com.something.something`).
+   - SageSaveSync uploads the folder and all its files/subfolders to `SageSaveSync/<RelativePath>` on FileJump.
+4. **On Device 2 (Zero Manual Folder Setup Needed):**
+   - Simply enter the same FileJump API Token in **Settings** and tap **Save & Connect FileJump** (or tap **Sync All Folders**).
+   - SageSaveSync automatically crawls your `SageSaveSync/` folder on FileJump, discovers every synced folder (`DOS Games`, `Android/data/com.something.something`, etc.), creates the exact matching `/storage/emulated/0/<RelativePath>` folders on Device 2, and downloads all files and subfolders.
