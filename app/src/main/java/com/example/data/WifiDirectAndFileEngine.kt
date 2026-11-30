@@ -116,7 +116,11 @@ class WifiDirectAndFileEngine(private val context: Context) {
      */
     fun hasAllFilesAccessPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
+            try {
+                Environment.isExternalStorageManager()
+            } catch (_: Throwable) {
+                true
+            }
         } else {
             true
         }

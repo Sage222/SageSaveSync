@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +20,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -53,7 +55,17 @@ data class RemoteFileJumpEntry(
     val mimeType: String
 )
 
-class FileJumpClient(context: Context) {
+private data class PaginatedFetchResult(
+    val entries: List<RemoteFileJumpEntry>,
+    val succeeded: Boolean,
+    val httpCode: Int = 0,
+    val errorSummary: String = ""
+)
+
+class FileJumpClient(
+    context: Context,
+    private val baseUrl: String = BASE_URL
+) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -70,11 +82,15 @@ class FileJumpClient(context: Context) {
         .retryOnConnectionFailure(true)
         .build()
 
-    // Cache of "parentId/folderName" -> FileJump folder ID
+    // Cache of "parentId/foldername_lower" -> FileJump folder ID
     private val folderIdCache = ConcurrentHashMap<String, String>()
 
     // Cache of "parentId" -> List of child folders & files in that FileJump folder
     private val folderChildrenCache = ConcurrentHashMap<String, MutableList<RemoteFileJumpEntry>>()
+
+    // Tracks whether the server rejected per_page=100 so we avoid repeating 422s
+    @Volatile
+    private var serverRejectsPerPageParam: Boolean = false
 
     private val _status = MutableStateFlow(buildInitialStatus())
     val status: StateFlow<FileJumpStatus> = _status.asStateFlow()
@@ -85,16 +101,24 @@ class FileJumpClient(context: Context) {
     @Volatile
     private var activeHttpCall: okhttp3.Call? = null
 
+    @Volatile
+    private var transferCancelRequested: Boolean = false
+
     fun clearFolderCaches() {
         folderIdCache.clear()
         folderChildrenCache.clear()
     }
 
+    fun resetCancellation() {
+        transferCancelRequested = false
+    }
+
     /**
      * Immediately cancels any in-flight OkHttp call (e.g. a large upload or download stream)
-     * when the user taps Cancel Sync.
+     * or rate-limit retry wait when the user taps Cancel Sync.
      */
     fun cancelActiveTransferCall() {
+        transferCancelRequested = true
         try {
             activeHttpCall?.cancel()
         } catch (_: Exception) {
@@ -113,47 +137,71 @@ class FileJumpClient(context: Context) {
         return nextState
     }
 
+    private fun sleepInterruptibly(durationMs: Long) {
+        var remaining = durationMs
+        while (remaining > 0L && !transferCancelRequested) {
+            val step = minOf(remaining, 250L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                return
+            }
+            remaining -= step
+        }
+    }
+
     /**
      * Executes an HTTP request with automatic retry and backoff on HTTP 429 (Too Many Requests),
      * transient 502/503/504 gateway errors, or transient network IOExceptions.
+     * Respects `Retry-After` up to 65 seconds for FileJump's 30 req/min free tier window.
      */
     private fun executeWithRetry(
-        maxRetries: Int = 4,
+        maxRetries: Int = 5,
         requestBuilder: () -> Request
     ): okhttp3.Response {
         var lastException: IOException? = null
+        val rateLimitDelaysMs = longArrayOf(5_000L, 10_000L, 18_000L, 30_000L, 45_000L)
+
         for (attempt in 0..maxRetries) {
+            if (transferCancelRequested) {
+                throw IOException("Sync canceled by user")
+            }
             val call = httpClient.newCall(requestBuilder())
             activeHttpCall = call
             try {
                 val response = call.execute()
                 if (response.code == 429 || response.code == 502 || response.code == 503 || response.code == 504) {
-                    if (attempt < maxRetries && !call.isCanceled()) {
+                    if (attempt < maxRetries && !call.isCanceled() && !transferCancelRequested) {
                         val retryAfterHeader = response.header("Retry-After")?.trim()?.toLongOrNull()
                         val waitMs = if (retryAfterHeader != null && retryAfterHeader > 0L) {
-                            (retryAfterHeader * 1000L).coerceAtMost(30_000L)
+                            (retryAfterHeader * 1000L).coerceAtMost(65_000L)
+                        } else if (response.code == 429) {
+                            rateLimitDelaysMs.getOrElse(attempt) { 30_000L }
                         } else {
-                            2500L * (attempt + 1)
+                            2_000L * (attempt + 1)
                         }
+                        Log.w(TAG, "FileJump HTTP ${response.code}; waiting ${waitMs}ms before retry ${attempt + 1}/$maxRetries")
                         response.close()
-                        try {
-                            Thread.sleep(waitMs)
-                        } catch (_: InterruptedException) {
+                        sleepInterruptibly(waitMs)
+                        if (transferCancelRequested) {
+                            throw IOException("Sync canceled by user")
                         }
                         continue
                     }
                 }
+                // Respect X-RateLimit-Remaining if FileJump signals we are at the last request in the window
+                val remainingHeader = response.header("X-RateLimit-Remaining")?.trim()?.toIntOrNull()
+                if (remainingHeader != null && remainingHeader <= 1 && response.isSuccessful) {
+                    sleepInterruptibly(2_000L)
+                }
                 return response
             } catch (e: IOException) {
                 lastException = e
-                if (call.isCanceled()) {
+                if (call.isCanceled() || transferCancelRequested) {
                     throw e
                 }
                 if (attempt < maxRetries) {
-                    try {
-                        Thread.sleep(1500L * (attempt + 1))
-                    } catch (_: InterruptedException) {
-                    }
+                    sleepInterruptibly(1_500L * (attempt + 1))
                 }
             } finally {
                 if (activeHttpCall === call) {
@@ -323,11 +371,10 @@ class FileJumpClient(context: Context) {
 
                     if (rootId.isNotBlank() && rootId != "root") {
                         multipartBuilder.addFormDataPart("folder_id", rootId)
-                        multipartBuilder.addFormDataPart("parent_id", rootId)
                     }
 
                     Request.Builder()
-                        .url("$BASE_URL/files")
+                        .url("$baseUrl/files")
                         .addHeader("Authorization", "Bearer $token")
                         .addHeader("Accept", "application/json")
                         .post(multipartBuilder.build())
@@ -336,7 +383,7 @@ class FileJumpClient(context: Context) {
                     val bodyStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         return@withContext Result.failure(
-                            IllegalStateException("FileJump manifest push HTTP ${resp.code}")
+                            IllegalStateException("FileJump manifest push HTTP ${resp.code}: ${bodyStr.take(140)}")
                         )
                     }
                     uploadedManifestName = extractFileNameFromUploadJson(bodyStr).orEmpty()
@@ -350,6 +397,21 @@ class FileJumpClient(context: Context) {
                         renameFileEntryOnFileJump(token, newManifestId, MANIFEST_FILE_NAME)
                     }
                     prefs.edit().putString(KEY_MANIFEST_FILE_ID, newManifestId).apply()
+                    val cachedRoot = folderChildrenCache.getOrPut(rootId) { mutableListOf() }
+                    synchronized(cachedRoot) {
+                        cachedRoot.removeAll { !it.isFolder && it.name.equals(MANIFEST_FILE_NAME, ignoreCase = true) }
+                        cachedRoot.add(
+                            RemoteFileJumpEntry(
+                                id = newManifestId,
+                                name = MANIFEST_FILE_NAME,
+                                isFolder = false,
+                                parentId = rootId,
+                                sizeBytes = jsonBytes.size.toLong(),
+                                updatedEpochMs = System.currentTimeMillis(),
+                                mimeType = "application/json"
+                            )
+                        )
+                    }
                 }
                 Result.success(nextState)
             } catch (e: Exception) {
@@ -363,10 +425,9 @@ class FileJumpClient(context: Context) {
      * Pulls `/SageSaveSync/.sagesavesync_manifest.json` AND directly crawls the live folder & file
      * tree inside `SageSaveSync/` on FileJump across all paginated pages (`page=1..last_page`).
      *
-     * CRITICAL: `crawledManifest.files` is the authoritative set of files & subfolders that actually
-     * exist on FileJump right now. Ghost entries in `.sagesavesync_manifest.json` that failed to
-     * upload previously are NOT unioned back into `files`, ensuring any missing files or subfolders
-     * are uploaded on the next sync.
+     * CRITICAL: Always re-verifies `/SageSaveSync` root folder ID against live FileJump `/folders`
+     * so deleting/recreating `/SageSaveSync` on FileJump never leaves a stale cached folder ID,
+     * and `crawledManifest.files` is the authoritative live set of remote items.
      */
     suspend fun pullManifestFromFileJump(): Result<FileJumpManifestState> = manifestMutex.withLock {
         val token = getApiToken()
@@ -376,18 +437,19 @@ class FileJumpClient(context: Context) {
 
         withContext(Dispatchers.IO) {
             try {
-                // Start each sync with fresh caches so live FileJump state is queried once per folder
+                // Start each sync with fresh caches so live FileJump state is queried accurately
                 clearFolderCaches()
+                resetCancellation()
 
-                val rootId = _status.value.rootFolderId?.takeIf { it.isNotBlank() }
-                    ?: findOrCreateFolder(token, ROOT_FOLDER_NAME, null).also { id ->
-                        prefs.edit().putString(KEY_ROOT_FOLDER_ID, id).apply()
-                    }
+                // Always resolve live /SageSaveSync folder ID so a deleted/recreated folder is never stale
+                val rootId = findOrCreateFolder(token, ROOT_FOLDER_NAME, null).also { id ->
+                    prefs.edit().putString(KEY_ROOT_FOLDER_ID, id).apply()
+                    _status.value = _status.value.copy(rootFolderId = id)
+                }
 
                 // 1. Try pulling .sagesavesync_manifest.json if it exists on FileJump (used for metadata hints)
                 var remoteManifest = FileJumpManifestState()
                 val manifestFileId = findFileByNameInFolder(token, rootId, MANIFEST_FILE_NAME)
-                    ?: prefs.getString(KEY_MANIFEST_FILE_ID, null)
 
                 if (!manifestFileId.isNullOrBlank()) {
                     prefs.edit().putString(KEY_MANIFEST_FILE_ID, manifestFileId).apply()
@@ -490,7 +552,7 @@ class FileJumpClient(context: Context) {
                 }
 
                 if (child.isFolder) {
-                    folderIdCache["$folderId/${child.name}"] = child.id
+                    folderIdCache["$folderId/${child.name.lowercase()}"] = child.id
                     discoveredFoldersByRelPath[normalizedRelPath] = child
                     walkFolder(child.id, normalizedRelPath, depth + 1)
                 } else {
@@ -683,6 +745,9 @@ class FileJumpClient(context: Context) {
     /**
      * Fetches all pages (`page=1..last_page`) for a paginated FileJump endpoint so folders with
      * >15 or >100 items are retrieved completely without hitting Laravel's 15-item default page size.
+     *
+     * Uses `per_page=100` first; if FileJump returns HTTP 400/422 (e.g., strict pagination validation),
+     * automatically falls back to `page=N` without `per_page` (and then bare URL on page 1).
      */
     private fun fetchPaginatedEntries(
         token: String,
@@ -690,20 +755,32 @@ class FileJumpClient(context: Context) {
         expectedParentId: String,
         defaultIsFolder: Boolean,
         supportsPagination: Boolean = true
-    ): List<RemoteFileJumpEntry> {
+    ): PaginatedFetchResult {
         val collected = mutableMapOf<String, RemoteFileJumpEntry>()
         var currentPage = 1
         var maxPage = 1
+        var anyPageSucceeded = false
+        var lastHttpCode = 0
+        var lastErrorBody = ""
+        var usePerPageParam = !serverRejectsPerPageParam
+        var usePageParam = supportsPagination
 
         while (currentPage <= maxPage && currentPage <= MAX_PAGINATION_PAGES) {
-            val pageUrl = if (supportsPagination) {
-                val sep = if (baseQueryUrl.contains("?")) "&" else "?"
-                "$baseQueryUrl${sep}per_page=200&perPage=200&page=$currentPage"
-            } else {
-                baseQueryUrl
+            if (transferCancelRequested) {
+                throw IOException("Sync canceled by user")
             }
 
+            val pageUrl = buildPaginatedUrl(
+                baseQueryUrl = baseQueryUrl,
+                page = currentPage,
+                includePage = usePageParam,
+                includePerPage = usePageParam && usePerPageParam
+            )
+
             try {
+                var retryWithoutPerPage = false
+                var retryBareUrl = false
+
                 executeWithRetry {
                     Request.Builder()
                         .url(pageUrl)
@@ -712,48 +789,118 @@ class FileJumpClient(context: Context) {
                         .get()
                         .build()
                 }.use { resp ->
-                    if (!resp.isSuccessful) {
-                        return collected.values.toList()
-                    }
+                    lastHttpCode = resp.code
                     val body = resp.body?.string().orEmpty()
-                    val pageEntries = parseEntriesFromJson(
-                        jsonStr = body,
-                        expectedParentId = expectedParentId,
-                        defaultIsFolder = defaultIsFolder
-                    )
-                    var newCountOnPage = 0
-                    for (entry in pageEntries) {
-                        val key = "${if (entry.isFolder) "D" else "F"}_${entry.id}"
-                        if (collected.put(key, entry) == null) {
-                            newCountOnPage++
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IllegalStateException("FileJump authentication failed (HTTP ${resp.code}). Please verify your API token in Settings.")
+                    }
+                    if (!resp.isSuccessful) {
+                        lastErrorBody = body.take(160)
+                        if (currentPage == 1 && (resp.code == 400 || resp.code == 422)) {
+                            if (usePerPageParam) {
+                                serverRejectsPerPageParam = true
+                                usePerPageParam = false
+                                retryWithoutPerPage = true
+                            } else if (usePageParam) {
+                                usePageParam = false
+                                retryBareUrl = true
+                            }
+                        }
+                        if (!retryWithoutPerPage && !retryBareUrl) {
+                            return PaginatedFetchResult(
+                                entries = collected.values.toList(),
+                                succeeded = anyPageSucceeded,
+                                httpCode = lastHttpCode,
+                                errorSummary = lastErrorBody
+                            )
+                        }
+                    } else {
+                        anyPageSucceeded = true
+                        val pageEntries = parseEntriesFromJson(
+                            jsonStr = body,
+                            expectedParentId = expectedParentId,
+                            defaultIsFolder = defaultIsFolder
+                        )
+                        var newCountOnPage = 0
+                        for (entry in pageEntries) {
+                            val key = "${if (entry.isFolder) "D" else "F"}_${entry.id}"
+                            if (collected.put(key, entry) == null) {
+                                newCountOnPage++
+                            }
+                        }
+
+                        if (!usePageParam) {
+                            return PaginatedFetchResult(
+                                entries = collected.values.toList(),
+                                succeeded = true,
+                                httpCode = lastHttpCode
+                            )
+                        }
+
+                        val reportedLastPage = extractLastPageFromJson(body)
+                        if (reportedLastPage > maxPage) {
+                            maxPage = reportedLastPage.coerceAtMost(MAX_PAGINATION_PAGES)
+                        } else if (reportedLastPage == 1 && hasNextPageUrlInJson(body) && newCountOnPage > 0) {
+                            maxPage = (currentPage + 1).coerceAtMost(MAX_PAGINATION_PAGES)
+                        } else if (reportedLastPage <= 1 && pageEntries.size >= 15 && newCountOnPage >= 15) {
+                            maxPage = (currentPage + 1).coerceAtMost(MAX_PAGINATION_PAGES)
+                        }
+
+                        if (newCountOnPage == 0) {
+                            return PaginatedFetchResult(
+                                entries = collected.values.toList(),
+                                succeeded = true,
+                                httpCode = lastHttpCode
+                            )
                         }
                     }
-
-                    if (!supportsPagination) {
-                        break
-                    }
-
-                    val reportedLastPage = extractLastPageFromJson(body)
-                    if (reportedLastPage > maxPage) {
-                        maxPage = reportedLastPage.coerceAtMost(MAX_PAGINATION_PAGES)
-                    } else if (reportedLastPage == 1 && hasNextPageUrlInJson(body) && newCountOnPage > 0) {
-                        maxPage = (currentPage + 1).coerceAtMost(MAX_PAGINATION_PAGES)
-                    } else if (reportedLastPage <= 1 && pageEntries.size >= 15 && newCountOnPage >= 15) {
-                        // Laravel default pagination is 15 items per page; probe next page if full page returned
-                        maxPage = (currentPage + 1).coerceAtMost(MAX_PAGINATION_PAGES)
-                    }
-
-                    if (newCountOnPage == 0) {
-                        break
-                    }
                 }
-            } catch (_: Exception) {
-                break
+
+                if (retryWithoutPerPage || retryBareUrl) {
+                    continue
+                }
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: IOException) {
+                if (transferCancelRequested) throw e
+                return PaginatedFetchResult(
+                    entries = collected.values.toList(),
+                    succeeded = anyPageSucceeded,
+                    httpCode = lastHttpCode,
+                    errorSummary = e.localizedMessage ?: "Network error"
+                )
+            } catch (e: Exception) {
+                return PaginatedFetchResult(
+                    entries = collected.values.toList(),
+                    succeeded = anyPageSucceeded,
+                    httpCode = lastHttpCode,
+                    errorSummary = e.localizedMessage ?: "Unexpected error"
+                )
             }
             currentPage++
         }
 
-        return collected.values.toList()
+        return PaginatedFetchResult(
+            entries = collected.values.toList(),
+            succeeded = anyPageSucceeded,
+            httpCode = lastHttpCode,
+            errorSummary = lastErrorBody
+        )
+    }
+
+    private fun buildPaginatedUrl(
+        baseQueryUrl: String,
+        page: Int,
+        includePage: Boolean,
+        includePerPage: Boolean
+    ): String {
+        if (!includePage) return baseQueryUrl
+        val sep = if (baseQueryUrl.contains("?")) "&" else "?"
+        return if (includePerPage) {
+            "$baseQueryUrl${sep}per_page=100&page=$page"
+        } else {
+            "$baseQueryUrl${sep}page=$page"
+        }
     }
 
     private fun extractLastPageFromJson(jsonStr: String): Int {
@@ -794,9 +941,9 @@ class FileJumpClient(context: Context) {
     }
 
     /**
-     * Queries FileJump REST API endpoints across all pages to list all child folders and files
-     * inside `parentId`, caching the result per `parentId` to prevent redundant HTTP requests
-     * and rate limiting.
+     * Queries FileJump's official REST API v1 endpoints (`GET /folders?parent_id=...` and
+     * `GET /files?folder_id=...`) across all pages to list child folders and files inside `parentId`.
+     * Only falls back to BeDrive endpoints if the official v1 endpoints both returned non-2xx.
      */
     private fun listChildrenOfFolder(
         token: String,
@@ -805,58 +952,74 @@ class FileJumpClient(context: Context) {
     ): List<RemoteFileJumpEntry> {
         if (useCache) {
             folderChildrenCache[parentId]?.let { cached ->
-                return cached.toList()
+                synchronized(cached) {
+                    return cached.toList()
+                }
             }
         }
 
         val entriesById = mutableMapOf<String, RemoteFileJumpEntry>()
 
-        // Primary paginated endpoints for folders, files, and BeDrive file-entries
-        val primaryEndpoints = listOf(
-            Triple("$BASE_URL/folders?parent_id=$parentId", true, true),
-            Triple("$BASE_URL/files?folder_id=$parentId", false, true),
-            Triple("$BASE_URL/file-entries?parentIds=$parentId", false, true)
+        // 1. Official FileJump REST API v1 endpoints (2 requests total per folder!)
+        val foldersRes = fetchPaginatedEntries(
+            token = token,
+            baseQueryUrl = "$baseUrl/folders?parent_id=$parentId",
+            expectedParentId = parentId,
+            defaultIsFolder = true,
+            supportsPagination = true
         )
-
-        for ((baseUrl, defaultIsFolder, paginated) in primaryEndpoints) {
-            val parsed = fetchPaginatedEntries(
-                token = token,
-                baseQueryUrl = baseUrl,
-                expectedParentId = parentId,
-                defaultIsFolder = defaultIsFolder,
-                supportsPagination = paginated
-            )
-            for (item in parsed) {
-                entriesById["${if (item.isFolder) "D" else "F"}_${item.id}"] = item
-            }
+        for (item in foldersRes.entries) {
+            entriesById["${if (item.isFolder) "D" else "F"}_${item.id}"] = item
         }
 
-        // Fallback endpoints only if primary endpoints returned no files/folders
-        if (entriesById.isEmpty()) {
+        val filesRes = fetchPaginatedEntries(
+            token = token,
+            baseQueryUrl = "$baseUrl/files?folder_id=$parentId",
+            expectedParentId = parentId,
+            defaultIsFolder = false,
+            supportsPagination = true
+        )
+        for (item in filesRes.entries) {
+            entriesById["${if (item.isFolder) "D" else "F"}_${item.id}"] = item
+        }
+
+        var anySucceeded = foldersRes.succeeded || filesRes.succeeded
+
+        // 2. Fallback endpoints ONLY if BOTH primary endpoints failed (non-2xx) — never spam fallbacks on empty folders!
+        if (!anySucceeded) {
             val fallbackEndpoints = listOf(
-                Triple("$BASE_URL/folders/$parentId", false, false),
-                Triple("$BASE_URL/files?parent_id=$parentId", false, true),
-                Triple("$BASE_URL/file-entries?parent_id=$parentId", false, true)
+                Triple("$baseUrl/file-entries?parentIds=$parentId", false, true),
+                Triple("$baseUrl/folders/$parentId", false, false)
             )
-            for ((baseUrl, defaultIsFolder, paginated) in fallbackEndpoints) {
-                val parsed = fetchPaginatedEntries(
+            for ((url, defaultIsFolder, paginated) in fallbackEndpoints) {
+                val res = fetchPaginatedEntries(
                     token = token,
-                    baseQueryUrl = baseUrl,
+                    baseQueryUrl = url,
                     expectedParentId = parentId,
                     defaultIsFolder = defaultIsFolder,
                     supportsPagination = paginated
                 )
-                for (item in parsed) {
-                    entriesById["${if (item.isFolder) "D" else "F"}_${item.id}"] = item
+                if (res.succeeded) {
+                    anySucceeded = true
+                    for (item in res.entries) {
+                        entriesById["${if (item.isFolder) "D" else "F"}_${item.id}"] = item
+                    }
+                    break
                 }
             }
+        }
+
+        if (!anySucceeded) {
+            val errCode = filesRes.httpCode.takeIf { it > 0 } ?: foldersRes.httpCode
+            val errMsg = filesRes.errorSummary.ifBlank { foldersRes.errorSummary }
+            throw IllegalStateException("FileJump failed listing folder #$parentId (HTTP $errCode): $errMsg")
         }
 
         val deduplicated = deduplicateNumberedFilesInFolder(token, entriesById.values.toList())
         folderChildrenCache[parentId] = deduplicated.toMutableList()
         for (entry in deduplicated) {
             if (entry.isFolder) {
-                folderIdCache["$parentId/${entry.name}"] = entry.id
+                folderIdCache["$parentId/${entry.name.lowercase()}"] = entry.id
             }
         }
         return deduplicated
@@ -978,14 +1141,22 @@ class FileJumpClient(context: Context) {
                         .trim()
                     if (name.isBlank()) continue
 
-                    val itemParent = (
-                        item.opt("parent_id")
-                            ?: item.opt("parentId")
-                            ?: item.opt("folder_id")
-                            ?: item.opt("folderId")
-                        )?.toString()?.takeIf { it.isNotBlank() && it != "null" && it != "0" }
+                    val hasParentField = item.has("parent_id") || item.has("parentId") ||
+                        item.has("folder_id") || item.has("folderId")
+                    val itemParent = listOf("parent_id", "parentId", "folder_id", "folderId")
+                        .firstNotNullOfOrNull { key ->
+                            if (!item.has(key)) {
+                                null
+                            } else {
+                                item.opt(key)
+                                    ?.takeIf { it != JSONObject.NULL }
+                                    ?.toString()
+                                    ?.trim()
+                                    ?.takeIf { it.isNotBlank() && it != "null" && it != "0" }
+                            }
+                        }
 
-                    if (expectedParentId.isNotBlank() && itemParent != null && itemParent != expectedParentId) {
+                    if (expectedParentId.isNotBlank() && hasParentField && itemParent != expectedParentId) {
                         continue
                     }
 
@@ -1174,6 +1345,33 @@ class FileJumpClient(context: Context) {
     }
 
     /**
+     * Resolves exact readable stream size for a local file path or SAF `content://` URI before
+     * starting an HTTP upload so OkHttp `Content-Length` always matches exact bytes written.
+     */
+    private fun resolveUploadContentLength(localUriOrPath: String, declaredSize: Long): Long {
+        val trimmed = localUriOrPath.trim()
+        if (trimmed.isBlank()) return -1L
+        if (!trimmed.startsWith("content://")) {
+            val f = File(trimmed)
+            if (f.exists() && f.isFile && f.canRead()) {
+                return f.length()
+            }
+            val canonical = File(fileEngine.resolveToCanonicalStoragePath(trimmed))
+            if (canonical.exists() && canonical.isFile && canonical.canRead()) {
+                return canonical.length()
+            }
+            return -1L
+        }
+        return try {
+            appContext.contentResolver.openAssetFileDescriptor(android.net.Uri.parse(trimmed), "r")?.use { afd ->
+                if (afd.length >= 0L) afd.length else if (declaredSize >= 0L) declaredSize else -1L
+            } ?: if (declaredSize >= 0L) declaredSize else -1L
+        } catch (_: Exception) {
+            if (declaredSize >= 0L) declaredSize else -1L
+        }
+    }
+
+    /**
      * Creates a streaming OkHttp `RequestBody` that reads directly from disk/SAF `InputStream`
      * in 64 KB chunks so files of any size (100 MB, 1.5 GB+) upload with zero heap exhaustion,
      * while reporting live bytes transferred to the progress UI.
@@ -1181,7 +1379,7 @@ class FileJumpClient(context: Context) {
     private fun createStreamingRequestBody(
         mediaType: MediaType,
         localUriOrPath: String,
-        fileSizeBytes: Long,
+        exactContentLength: Long,
         fallbackBytes: ByteArray,
         onProgressBytes: ((Long) -> Unit)? = null
     ): RequestBody {
@@ -1192,9 +1390,7 @@ class FileJumpClient(context: Context) {
         return object : RequestBody() {
             override fun contentType(): MediaType = mediaType
 
-            override fun contentLength(): Long {
-                return if (fileSizeBytes >= 0L) fileSizeBytes else -1L
-            }
+            override fun contentLength(): Long = exactContentLength
 
             override fun writeTo(sink: BufferedSink) {
                 val inputStream = fileEngine.openInputStreamForLocalItem(localUriOrPath)
@@ -1205,6 +1401,9 @@ class FileJumpClient(context: Context) {
                         var lastReported = 0L
                         var read: Int
                         while (input.read(buffer).also { read = it } != -1) {
+                            if (transferCancelRequested) {
+                                throw IOException("Upload canceled by user")
+                            }
                             sink.write(buffer, 0, read)
                             writtenSoFar += read
                             if (onProgressBytes != null && (writtenSoFar - lastReported >= 131_072L)) {
@@ -1214,9 +1413,13 @@ class FileJumpClient(context: Context) {
                         }
                         onProgressBytes?.invoke(writtenSoFar)
                     }
-                } else if (fallbackBytes.isNotEmpty()) {
-                    sink.write(fallbackBytes)
+                } else if (fallbackBytes.isNotEmpty() || exactContentLength == 0L) {
+                    if (fallbackBytes.isNotEmpty()) {
+                        sink.write(fallbackBytes)
+                    }
                     onProgressBytes?.invoke(fallbackBytes.size.toLong())
+                } else {
+                    throw IOException("Cannot open local file for upload: $localUriOrPath")
                 }
             }
         }
@@ -1246,6 +1449,20 @@ class FileJumpClient(context: Context) {
         }
 
         try {
+            // Verify local stream is actually readable before making any remote calls
+            val exactContentLength = if (localUriOrPath.isNotBlank()) {
+                val probe = fileEngine.openInputStreamForLocalItem(localUriOrPath)
+                if (probe == null && rawBytes.isEmpty() && fileSizeBytes > 0L) {
+                    return@withContext Result.failure(
+                        IOException("Cannot read local file '$fileName' ($localUriOrPath). Grant 'Manage All Files' permission.")
+                    )
+                }
+                probe?.close()
+                resolveUploadContentLength(localUriOrPath, fileSizeBytes)
+            } else {
+                rawBytes.size.toLong()
+            }
+
             val cleanPairRel = fileEngine.extractRelativeStoragePath(pairFolderName)
             val subfolderPath = if (relativePath.contains("/")) {
                 relativePath.substringBeforeLast("/")
@@ -1263,45 +1480,76 @@ class FileJumpClient(context: Context) {
                 deleteFileEntriesOnFileJump(token, existingIdsToDelete, targetFolderId)
             }
 
-            val mediaType = (mimeType.ifBlank { "application/octet-stream" }).toMediaType()
+            val mediaType = (mimeType.ifBlank { "application/octet-stream" }).toMediaTypeOrNull()
+                ?: "application/octet-stream".toMediaType()
+            val safeFileName = fileName.replace("\"", "").replace("\r", "").replace("\n", "").ifBlank { "file.bin" }
             var uploadedName = ""
 
-            val uploadedId = executeWithRetry {
-                onProgressBytes?.invoke(0L)
-                val fileRequestBody = createStreamingRequestBody(
-                    mediaType = mediaType,
-                    localUriOrPath = localUriOrPath,
-                    fileSizeBytes = fileSizeBytes,
-                    fallbackBytes = rawBytes,
-                    onProgressBytes = onProgressBytes
+            fun executeUploadPost(includeParentIdFallback: Boolean): Pair<Int, String> {
+                return executeWithRetry {
+                    onProgressBytes?.invoke(0L)
+                    val fileRequestBody = createStreamingRequestBody(
+                        mediaType = mediaType,
+                        localUriOrPath = localUriOrPath,
+                        exactContentLength = exactContentLength,
+                        fallbackBytes = rawBytes,
+                        onProgressBytes = onProgressBytes
+                    )
+                    val multipartBuilder = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("file", safeFileName, fileRequestBody)
+
+                    if (targetFolderId.isNotBlank() && targetFolderId != "root") {
+                        multipartBuilder.addFormDataPart("folder_id", targetFolderId)
+                        if (includeParentIdFallback) {
+                            multipartBuilder.addFormDataPart("parent_id", targetFolderId)
+                        }
+                    }
+
+                    Request.Builder()
+                        .url("$baseUrl/files")
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("Accept", "application/json")
+                        .post(multipartBuilder.build())
+                        .build()
+                }.use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            }
+
+            var (httpCode, bodyStr) = executeUploadPost(includeParentIdFallback = false)
+            if (httpCode == 422 && targetFolderId.isNotBlank() && targetFolderId != "root" &&
+                bodyStr.contains("parent", ignoreCase = true)
+            ) {
+                val retryRes = executeUploadPost(includeParentIdFallback = true)
+                httpCode = retryRes.first
+                bodyStr = retryRes.second
+            }
+
+            if (httpCode !in 200..299) {
+                return@withContext Result.failure(
+                    IllegalStateException("FileJump upload HTTP $httpCode for '$fileName': ${bodyStr.take(180)}")
                 )
-                val multipartBuilder = MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", fileName, fileRequestBody)
+            }
 
-                if (targetFolderId.isNotBlank() && targetFolderId != "root") {
-                    multipartBuilder.addFormDataPart("folder_id", targetFolderId)
-                    multipartBuilder.addFormDataPart("parent_id", targetFolderId)
-                }
-
-                Request.Builder()
-                    .url("$BASE_URL/files")
-                    .addHeader("Authorization", "Bearer $token")
-                    .addHeader("Accept", "application/json")
-                    .post(multipartBuilder.build())
-                    .build()
-            }.use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
+            uploadedName = extractFileNameFromUploadJson(bodyStr).orEmpty()
+            var uploadedId = extractFileIdFromUploadJson(bodyStr)
+            if (uploadedId.isNullOrBlank()) {
+                // Upload returned HTTP 2xx with an unconventional JSON wrapper -> refresh folder to find the uploaded file ID
+                folderChildrenCache.remove(targetFolderId)
+                val refreshed = listChildrenOfFolder(token, targetFolderId, useCache = false)
+                val match = refreshed.lastOrNull { !it.isFolder && it.name.equals(safeFileName, ignoreCase = true) }
+                    ?: refreshed.lastOrNull {
+                        !it.isFolder && stripNumberedSuffixIfDuplicate(it.name).equals(safeFileName, ignoreCase = true)
+                    }
+                if (match != null) {
+                    uploadedId = match.id
+                    uploadedName = match.name
+                } else {
                     return@withContext Result.failure(
-                        IllegalStateException("FileJump upload HTTP ${resp.code}: ${bodyStr.take(160)}")
+                        IllegalStateException("FileJump upload HTTP $httpCode returned no file ID for '$fileName': ${bodyStr.take(160)}")
                     )
                 }
-                uploadedName = extractFileNameFromUploadJson(bodyStr).orEmpty()
-                extractFileIdFromUploadJson(bodyStr)
-                    ?: return@withContext Result.failure(
-                        IllegalStateException("Could not parse file ID from FileJump response: ${bodyStr.take(160)}")
-                    )
             }
 
             // If FileJump still auto-renamed the uploaded file (e.g. "test (1).txt"), remove any remaining
@@ -1325,7 +1573,7 @@ class FileJumpClient(context: Context) {
                         name = fileName,
                         isFolder = false,
                         parentId = targetFolderId,
-                        sizeBytes = if (fileSizeBytes >= 0L) fileSizeBytes else rawBytes.size.toLong(),
+                        sizeBytes = if (exactContentLength >= 0L) exactContentLength else rawBytes.size.toLong(),
                         updatedEpochMs = System.currentTimeMillis(),
                         mimeType = mimeType
                     )
@@ -1383,9 +1631,9 @@ class FileJumpClient(context: Context) {
 
         try {
             val downloadEndpoints = listOf(
-                "$BASE_URL/files/$resolvedId/download",
-                "$BASE_URL/file-entries/$resolvedId/download",
-                "$BASE_URL/file-entries/download/$resolvedId"
+                "$baseUrl/files/$resolvedId/download",
+                "$baseUrl/file-entries/$resolvedId/download",
+                "$baseUrl/file-entries/download/$resolvedId"
             )
 
             for (endpoint in downloadEndpoints) {
@@ -1439,7 +1687,7 @@ class FileJumpClient(context: Context) {
             // Fallback: fetch file details JSON to extract download_url
             executeWithRetry {
                 Request.Builder()
-                    .url("$BASE_URL/files/$resolvedId")
+                    .url("$baseUrl/files/$resolvedId")
                     .addHeader("Authorization", "Bearer $token")
                     .addHeader("Accept", "application/json")
                     .get()
@@ -1484,7 +1732,7 @@ class FileJumpClient(context: Context) {
     ): Result<ScannedFileItem> {
         executeWithRetry {
             val reqBuilder = Request.Builder().url(url).get()
-            if (url.contains("filejump.com")) {
+            if (url.contains("filejump.com") || url.startsWith(baseUrl)) {
                 reqBuilder.addHeader("Authorization", "Bearer $token")
             }
             reqBuilder.build()
@@ -1541,9 +1789,9 @@ class FileJumpClient(context: Context) {
 
         try {
             val downloadEndpoints = listOf(
-                "$BASE_URL/files/$resolvedId/download",
-                "$BASE_URL/file-entries/$resolvedId/download",
-                "$BASE_URL/file-entries/download/$resolvedId"
+                "$baseUrl/files/$resolvedId/download",
+                "$baseUrl/file-entries/$resolvedId/download",
+                "$baseUrl/file-entries/download/$resolvedId"
             )
 
             for (endpoint in downloadEndpoints) {
@@ -1574,7 +1822,7 @@ class FileJumpClient(context: Context) {
 
             executeWithRetry {
                 Request.Builder()
-                    .url("$BASE_URL/files/$resolvedId")
+                    .url("$baseUrl/files/$resolvedId")
                     .addHeader("Authorization", "Bearer $token")
                     .addHeader("Accept", "application/json")
                     .get()
@@ -1601,7 +1849,7 @@ class FileJumpClient(context: Context) {
     private fun fetchRawBytesFromUrl(url: String, token: String): Result<ByteArray> {
         executeWithRetry {
             val reqBuilder = Request.Builder().url(url).get()
-            if (url.contains("filejump.com")) {
+            if (url.contains("filejump.com") || url.startsWith(baseUrl)) {
                 reqBuilder.addHeader("Authorization", "Bearer $token")
             }
             reqBuilder.build()
@@ -1614,8 +1862,9 @@ class FileJumpClient(context: Context) {
     }
 
     /**
-     * Permanently deletes file entry IDs on FileJump so replacing a file with a newer version
-     * never causes FileJump to rename the new upload to `name (1).ext`.
+     * Permanently deletes file entry IDs on FileJump using official `DELETE /api/v1/files/{id}`
+     * first so replacing a file with a newer version never causes FileJump to rename the new
+     * upload to `name (1).ext`.
      */
     private fun deleteFileEntriesOnFileJump(
         token: String,
@@ -1633,9 +1882,35 @@ class FileJumpClient(context: Context) {
             }
         }
 
+        val failedSingleIds = mutableListOf<String>()
+        for (fileId in cleanIds) {
+            var deleted = false
+            try {
+                executeWithRetry(maxRetries = 2) {
+                    Request.Builder()
+                        .url("$baseUrl/files/$fileId")
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("Accept", "application/json")
+                        .delete()
+                        .build()
+                }.use { resp ->
+                    if (resp.isSuccessful || resp.code == 404) {
+                        deleted = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            if (!deleted) {
+                failedSingleIds.add(fileId)
+            }
+        }
+
+        if (failedSingleIds.isEmpty()) return
+
+        // Fallback to BeDrive batch delete only for IDs where DELETE /files/{id} did not succeed
         val jsonMedia = "application/json; charset=UTF-8".toMediaType()
         val idJsonArray = JSONArray().apply {
-            cleanIds.forEach { id ->
+            failedSingleIds.forEach { id ->
                 val num = id.toLongOrNull()
                 if (num != null) put(num) else put(id)
             }
@@ -1647,9 +1922,9 @@ class FileJumpClient(context: Context) {
         }.toString()
 
         try {
-            executeWithRetry(maxRetries = 2) {
+            executeWithRetry(maxRetries = 1) {
                 Request.Builder()
-                    .url("$BASE_URL/file-entries/delete")
+                    .url("$baseUrl/file-entries/delete")
                     .addHeader("Authorization", "Bearer $token")
                     .addHeader("Accept", "application/json")
                     .post(batchBody.toRequestBody(jsonMedia))
@@ -1659,45 +1934,22 @@ class FileJumpClient(context: Context) {
             }
         } catch (_: Exception) {
         }
-
-        for (fileId in cleanIds) {
-            val singleUrls = listOf(
-                "$BASE_URL/files/$fileId",
-                "$BASE_URL/file-entries/$fileId"
-            )
-            for (url in singleUrls) {
-                try {
-                    executeWithRetry(maxRetries = 1) {
-                        Request.Builder()
-                            .url(url)
-                            .addHeader("Authorization", "Bearer $token")
-                            .addHeader("Accept", "application/json")
-                            .delete()
-                            .build()
-                    }.use { resp ->
-                        if (resp.isSuccessful) break
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
     }
 
     /**
-     * Renames a file entry on FileJump back to `targetFileName` in case FileJump's upload endpoint
-     * auto-suffixed it with ` (1)`.
+     * Renames a file entry on FileJump back to `targetFileName` using official `PUT /api/v1/files/{id}`
+     * in case FileJump's upload endpoint auto-suffixed it with ` (1)`.
      */
     private fun renameFileEntryOnFileJump(token: String, fileId: String, targetFileName: String) {
         if (fileId.isBlank() || targetFileName.isBlank()) return
         val jsonMedia = "application/json; charset=UTF-8".toMediaType()
         val bodyStr = JSONObject().apply {
             put("name", targetFileName)
-            put("file_name", targetFileName)
         }.toString()
 
         val candidateUrls = listOf(
-            "$BASE_URL/file-entries/$fileId",
-            "$BASE_URL/files/$fileId"
+            "$baseUrl/files/$fileId",
+            "$baseUrl/file-entries/$fileId"
         )
         for (url in candidateUrls) {
             try {
@@ -1713,19 +1965,6 @@ class FileJumpClient(context: Context) {
                 }
             } catch (_: Exception) {
             }
-            try {
-                executeWithRetry(maxRetries = 2) {
-                    Request.Builder()
-                        .url(url)
-                        .addHeader("Authorization", "Bearer $token")
-                        .addHeader("Accept", "application/json")
-                        .patch(bodyStr.toRequestBody(jsonMedia))
-                        .build()
-                }.use { resp ->
-                    if (resp.isSuccessful) return
-                }
-            } catch (_: Exception) {
-            }
         }
     }
 
@@ -1733,7 +1972,7 @@ class FileJumpClient(context: Context) {
      * Finds all file entry IDs in `folderId` whose name matches `fileName` OR any FileJump
      * auto-numbered duplicate of `fileName` (such as `test (1).txt` when `fileName` is `test.txt`).
      * Uses the cached folder listing (`listChildrenOfFolder(useCache = true)`) so uploading 100+ files
-     * does NOT trigger 500 redundant GET requests.
+     * does NOT trigger redundant GET requests.
      */
     private fun findAllFileIdsForNameOrNumbered(
         token: String,
@@ -1762,148 +2001,206 @@ class FileJumpClient(context: Context) {
     }
 
     private fun findOrCreateFolder(token: String, folderName: String, parentId: String?): String {
-        val cacheKey = "${parentId ?: "root"}/$folderName"
+        val cacheKey = "${parentId ?: "root"}/${folderName.lowercase()}"
         folderIdCache[cacheKey]?.let { return it }
 
-        // Check in-memory folderChildrenCache if parentId was already listed
-        if (!parentId.isNullOrBlank()) {
-            val cachedFolder = folderChildrenCache[parentId]?.firstOrNull {
-                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+        // Check in-memory folderChildrenCache if parentId was already listed during this sync
+        val parentAlreadyCached = !parentId.isNullOrBlank() && folderChildrenCache.containsKey(parentId)
+        if (parentAlreadyCached) {
+            val cachedFolder = folderChildrenCache[parentId]?.let { list ->
+                synchronized(list) {
+                    list.firstOrNull { it.isFolder && it.name.equals(folderName, ignoreCase = true) }
+                }
             }
             if (cachedFolder != null) {
                 folderIdCache[cacheKey] = cachedFolder.id
                 return cachedFolder.id
             }
-        }
-
-        // Query paginated /folders endpoint across all pages
-        val baseListUrl = if (!parentId.isNullOrBlank()) {
-            "$BASE_URL/folders?parent_id=$parentId"
         } else {
-            "$BASE_URL/folders"
-        }
-
-        val existingFolders = fetchPaginatedEntries(
-            token = token,
-            baseQueryUrl = baseListUrl,
-            expectedParentId = parentId.orEmpty(),
-            defaultIsFolder = true,
-            supportsPagination = true
-        )
-        for (f in existingFolders) {
-            if (f.isFolder) {
-                val fKey = "${f.parentId ?: parentId ?: "root"}/${f.name}"
-                folderIdCache[fKey] = f.id
-                if (f.name.equals(folderName, ignoreCase = true)) {
-                    if (parentId == null || f.parentId == null || f.parentId == parentId) {
-                        folderIdCache[cacheKey] = f.id
-                        return f.id
-                    }
-                }
+            // Query paginated /folders endpoint across all pages
+            val baseListUrl = if (!parentId.isNullOrBlank()) {
+                "$baseUrl/folders?parent_id=$parentId"
+            } else {
+                "$baseUrl/folders"
             }
-        }
 
-        // Also check cached/paginated children of parentId if parentId is non-null
-        if (!parentId.isNullOrBlank()) {
-            val children = listChildrenOfFolder(token, parentId, useCache = true)
-            val matchedChild = children.firstOrNull {
-                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+            val existingFoldersRes = fetchPaginatedEntries(
+                token = token,
+                baseQueryUrl = baseListUrl,
+                expectedParentId = parentId.orEmpty(),
+                defaultIsFolder = true,
+                supportsPagination = true
+            )
+            if (!existingFoldersRes.succeeded && existingFoldersRes.httpCode > 0) {
+                throw IllegalStateException(
+                    "FileJump GET /folders failed (HTTP ${existingFoldersRes.httpCode}): ${existingFoldersRes.errorSummary}"
+                )
             }
-            if (matchedChild != null) {
-                folderIdCache[cacheKey] = matchedChild.id
-                return matchedChild.id
-            }
-        }
 
-        val payloadJson = JSONObject().apply {
-            put("name", folderName)
-            if (!parentId.isNullOrBlank()) {
-                val numericParent = parentId.toLongOrNull()
-                if (numericParent != null) {
-                    put("parent_id", numericParent)
-                    put("parentId", numericParent)
-                    put("folder_id", numericParent)
-                } else {
-                    put("parent_id", parentId)
-                    put("parentId", parentId)
-                    put("folder_id", parentId)
-                }
+            // Prefer exact root-level match (parentId == null) when searching root folders
+            val sortedExisting = if (parentId.isNullOrBlank()) {
+                existingFoldersRes.entries.sortedBy { if (it.parentId == null) 0 else 1 }
+            } else {
+                existingFoldersRes.entries
             }
-        }.toString()
 
-        executeWithRetry {
-            Request.Builder()
-                .url("$BASE_URL/folders")
-                .addHeader("Authorization", "Bearer $token")
-                .addHeader("Accept", "application/json")
-                .post(payloadJson.toRequestBody("application/json; charset=UTF-8".toMediaType()))
-                .build()
-        }.use { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (resp.isSuccessful) {
-                val createdId = extractFolderIdFromCreateJson(bodyStr)
-                if (!createdId.isNullOrBlank()) {
-                    folderIdCache[cacheKey] = createdId
-                    if (!parentId.isNullOrBlank()) {
-                        val cachedList = folderChildrenCache.getOrPut(parentId) { mutableListOf() }
-                        synchronized(cachedList) {
-                            cachedList.removeAll { it.isFolder && it.name.equals(folderName, ignoreCase = true) }
-                            cachedList.add(
-                                RemoteFileJumpEntry(
-                                    id = createdId,
-                                    name = folderName,
-                                    isFolder = true,
-                                    parentId = parentId,
-                                    sizeBytes = 0L,
-                                    updatedEpochMs = System.currentTimeMillis(),
-                                    mimeType = WifiDirectAndFileEngine.FOLDER_MIME_TYPE
-                                )
-                            )
+            for (f in sortedExisting) {
+                if (f.isFolder) {
+                    val fKey = "${f.parentId ?: parentId ?: "root"}/${f.name.lowercase()}"
+                    folderIdCache[fKey] = f.id
+                    if (f.name.equals(folderName, ignoreCase = true)) {
+                        if (parentId == null) {
+                            if (f.parentId == null) {
+                                folderIdCache[cacheKey] = f.id
+                                return f.id
+                            }
+                        } else if (f.parentId == null || f.parentId == parentId) {
+                            folderIdCache[cacheKey] = f.id
+                            return f.id
                         }
                     }
-                    return createdId
                 }
             }
-
-            // If folder already existed on FileJump or response format differed, re-fetch fresh folder listing
-            if (!parentId.isNullOrBlank()) {
-                folderChildrenCache.remove(parentId)
-                val refreshed = listChildrenOfFolder(token, parentId, useCache = false)
-                val matched = refreshed.firstOrNull {
-                    it.isFolder && it.name.equals(folderName, ignoreCase = true)
-                }
-                if (matched != null) {
-                    folderIdCache[cacheKey] = matched.id
-                    return matched.id
-                }
-            } else {
-                val refreshedRoots = fetchPaginatedEntries(
-                    token = token,
-                    baseQueryUrl = "$BASE_URL/folders",
-                    expectedParentId = "",
-                    defaultIsFolder = true,
-                    supportsPagination = true
-                )
-                val matchedRoot = refreshedRoots.firstOrNull {
-                    it.isFolder && it.name.equals(folderName, ignoreCase = true)
-                }
-                if (matchedRoot != null) {
-                    folderIdCache[cacheKey] = matchedRoot.id
-                    return matchedRoot.id
-                }
-            }
-            throw IllegalStateException("FileJump POST /folders HTTP ${resp.code}: ${bodyStr.take(140)}")
         }
+
+        // Create folder using clean official FileJump v1 JSON payload: {"name": ..., "parent_id": ...}
+        fun postCreateFolder(includeFallbackKeys: Boolean): Pair<Int, String> {
+            val payloadJson = JSONObject().apply {
+                put("name", folderName)
+                if (!parentId.isNullOrBlank()) {
+                    val numericParent = parentId.toLongOrNull()
+                    if (numericParent != null) {
+                        put("parent_id", numericParent)
+                        if (includeFallbackKeys) {
+                            put("parentId", numericParent)
+                            put("folder_id", numericParent)
+                        }
+                    } else {
+                        put("parent_id", parentId)
+                        if (includeFallbackKeys) {
+                            put("parentId", parentId)
+                            put("folder_id", parentId)
+                        }
+                    }
+                }
+            }.toString()
+
+            return executeWithRetry {
+                Request.Builder()
+                    .url("$baseUrl/folders")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .post(payloadJson.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+                    .build()
+            }.use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+        }
+
+        var (httpCode, bodyStr) = postCreateFolder(includeFallbackKeys = false)
+        if (httpCode !in 200..299 && !parentId.isNullOrBlank() && (httpCode == 400 || httpCode == 422)) {
+            // Re-check if folder already existed before trying fallback field names
+            folderChildrenCache.remove(parentId)
+            val refreshed = try {
+                listChildrenOfFolder(token, parentId, useCache = false)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val matched = refreshed.firstOrNull {
+                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+            }
+            if (matched != null) {
+                folderIdCache[cacheKey] = matched.id
+                return matched.id
+            }
+            val fallbackRes = postCreateFolder(includeFallbackKeys = true)
+            httpCode = fallbackRes.first
+            bodyStr = fallbackRes.second
+        }
+
+        if (httpCode in 200..299) {
+            val createdId = extractFolderIdFromCreateJson(bodyStr)
+            if (!createdId.isNullOrBlank()) {
+                folderIdCache[cacheKey] = createdId
+                // Brand new folder is empty -> seed cache so first file upload does 0 redundant GETs!
+                folderChildrenCache.putIfAbsent(createdId, mutableListOf())
+                if (!parentId.isNullOrBlank()) {
+                    val cachedList = folderChildrenCache.getOrPut(parentId) { mutableListOf() }
+                    synchronized(cachedList) {
+                        cachedList.removeAll { it.isFolder && it.name.equals(folderName, ignoreCase = true) }
+                        cachedList.add(
+                            RemoteFileJumpEntry(
+                                id = createdId,
+                                name = folderName,
+                                isFolder = true,
+                                parentId = parentId,
+                                sizeBytes = 0L,
+                                updatedEpochMs = System.currentTimeMillis(),
+                                mimeType = WifiDirectAndFileEngine.FOLDER_MIME_TYPE
+                            )
+                        )
+                    }
+                }
+                return createdId
+            }
+        }
+
+        // If folder already existed on FileJump or response format differed, re-fetch fresh folder listing
+        if (!parentId.isNullOrBlank()) {
+            folderChildrenCache.remove(parentId)
+            val refreshed = listChildrenOfFolder(token, parentId, useCache = false)
+            val matched = refreshed.firstOrNull {
+                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+            }
+            if (matched != null) {
+                folderIdCache[cacheKey] = matched.id
+                return matched.id
+            }
+        } else {
+            val refreshedRoots = fetchPaginatedEntries(
+                token = token,
+                baseQueryUrl = "$baseUrl/folders",
+                expectedParentId = "",
+                defaultIsFolder = true,
+                supportsPagination = true
+            ).entries
+            val matchedRoot = refreshedRoots.firstOrNull {
+                it.isFolder && it.name.equals(folderName, ignoreCase = true) && it.parentId == null
+            } ?: refreshedRoots.firstOrNull {
+                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+            }
+            if (matchedRoot != null) {
+                folderIdCache[cacheKey] = matchedRoot.id
+                return matchedRoot.id
+            }
+        }
+        throw IllegalStateException("FileJump POST /folders ('$folderName') HTTP $httpCode: ${bodyStr.take(160)}")
+    }
+
+    private fun extractIdFromJsonObject(obj: JSONObject?): String? {
+        if (obj == null) return null
+        val keys = listOf("id", "file_id", "folder_id", "entry_id", "uuid")
+        for (k in keys) {
+            val v = obj.opt(k)?.takeIf { it != JSONObject.NULL }?.toString()?.trim()
+            if (!v.isNullOrBlank() && v != "null" && v != "0") return v
+        }
+        return null
     }
 
     private fun extractFolderIdFromCreateJson(jsonStr: String): String? {
         return try {
             val obj = JSONObject(jsonStr.trim())
             val dataObj = obj.optJSONObject("data")
-                ?: obj.optJSONObject("folder")
-                ?: obj.optJSONObject("fileEntry")
-                ?: obj
-            dataObj.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            val candidates = listOfNotNull(
+                dataObj?.optJSONObject("folder"),
+                dataObj?.optJSONObject("fileEntry"),
+                dataObj,
+                obj.optJSONObject("folder"),
+                obj.optJSONObject("fileEntry"),
+                obj.optJSONArray("data")?.optJSONObject(0),
+                obj
+            )
+            candidates.firstNotNullOfOrNull { extractIdFromJsonObject(it) }
         } catch (_: Exception) {
             null
         }
@@ -1913,10 +2210,19 @@ class FileJumpClient(context: Context) {
         return try {
             val obj = JSONObject(jsonStr.trim())
             val dataObj = obj.optJSONObject("data")
-                ?: obj.optJSONObject("fileEntry")
-                ?: obj.optJSONObject("file")
-                ?: obj
-            dataObj.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            val candidates = listOfNotNull(
+                dataObj?.optJSONObject("file"),
+                dataObj?.optJSONObject("fileEntry"),
+                dataObj?.optJSONObject("entry"),
+                dataObj,
+                obj.optJSONObject("file"),
+                obj.optJSONObject("fileEntry"),
+                obj.optJSONObject("entry"),
+                obj.optJSONArray("data")?.optJSONObject(0),
+                obj.optJSONArray("files")?.optJSONObject(0),
+                obj
+            )
+            candidates.firstNotNullOfOrNull { extractIdFromJsonObject(it) }
         } catch (_: Exception) {
             null
         }
@@ -1926,13 +2232,21 @@ class FileJumpClient(context: Context) {
         return try {
             val obj = JSONObject(jsonStr.trim())
             val dataObj = obj.optJSONObject("data")
-                ?: obj.optJSONObject("fileEntry")
-                ?: obj.optJSONObject("file")
-                ?: obj
-            dataObj.optString("name", "")
-                .ifBlank { dataObj.optString("file_name", "") }
-                .trim()
-                .takeIf { it.isNotBlank() }
+            val candidates = listOfNotNull(
+                dataObj?.optJSONObject("file"),
+                dataObj?.optJSONObject("fileEntry"),
+                dataObj,
+                obj.optJSONObject("file"),
+                obj.optJSONObject("fileEntry"),
+                obj.optJSONArray("data")?.optJSONObject(0),
+                obj.optJSONArray("files")?.optJSONObject(0),
+                obj
+            )
+            for (c in candidates) {
+                val n = c.optString("name", "").ifBlank { c.optString("file_name", "") }.trim()
+                if (n.isNotBlank()) return n
+            }
+            null
         } catch (_: Exception) {
             null
         }

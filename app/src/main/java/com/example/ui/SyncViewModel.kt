@@ -425,6 +425,7 @@ class SyncViewModel(
     fun syncAllPairsNow() {
         if (activeSyncJob?.isActive == true) return
         cancelRequested = false
+        fileJumpClient.resetCancellation()
         activeSyncJob = viewModelScope.launch {
             try {
                 if (fileJumpClient.getApiToken().isNotBlank()) {
@@ -436,7 +437,26 @@ class SyncViewModel(
                         totalFiles = 1,
                         statusMessage = "Discovering folders & files in FileJump /SageSaveSync..."
                     )
-                    fileJumpClient.pullManifestFromFileJump()
+                    val pullRes = fileJumpClient.pullManifestFromFileJump()
+                    if (pullRes.isFailure) {
+                        val errMsg = pullRes.exceptionOrNull()?.localizedMessage ?: "Could not reach FileJump API"
+                        recordAuditLog(
+                            pairId = "filejump_sync",
+                            pairName = "FileJump /SageSaveSync",
+                            level = "ERROR",
+                            transport = "CLOUD",
+                            action = "FILEJUMP_SCAN_FAILED",
+                            fileName = "/SageSaveSync",
+                            details = "Failed to scan FileJump /SageSaveSync before sync: $errMsg",
+                            bytesTransferred = 0L
+                        )
+                        _transferProgress.value = ActiveTransferProgress(
+                            isSyncing = false,
+                            statusMessage = "Sync failed: $errMsg"
+                        )
+                        _bannerNotice.value = "FileJump scan failed: $errMsg"
+                        return@launch
+                    }
                 }
                 val pairs = fileJumpClient.manifestState.value.pairs
                 if (pairs.isEmpty()) {
@@ -464,6 +484,7 @@ class SyncViewModel(
     fun syncSinglePairNow(pair: SyncPair) {
         if (activeSyncJob?.isActive == true) return
         cancelRequested = false
+        fileJumpClient.resetCancellation()
         activeSyncJob = viewModelScope.launch {
             try {
                 if (fileJumpClient.getApiToken().isNotBlank()) {
@@ -475,7 +496,27 @@ class SyncViewModel(
                         totalFiles = 1,
                         statusMessage = "Checking FileJump /SageSaveSync/${pair.name}..."
                     )
-                    fileJumpClient.pullManifestFromFileJump()
+                    val pullRes = fileJumpClient.pullManifestFromFileJump()
+                    if (pullRes.isFailure) {
+                        val errMsg = pullRes.exceptionOrNull()?.localizedMessage ?: "Could not reach FileJump API"
+                        recordAuditLog(
+                            pairId = pair.id,
+                            pairName = pair.name,
+                            level = "ERROR",
+                            transport = "CLOUD",
+                            action = "FILEJUMP_SCAN_FAILED",
+                            fileName = "/SageSaveSync/${pair.name}",
+                            details = "Failed to scan FileJump /SageSaveSync before syncing '${pair.name}': $errMsg",
+                            bytesTransferred = 0L
+                        )
+                        _transferProgress.value = ActiveTransferProgress(
+                            isSyncing = false,
+                            currentPairName = pair.name,
+                            statusMessage = "Sync failed: $errMsg"
+                        )
+                        _bannerNotice.value = "FileJump scan failed: $errMsg"
+                        return@launch
+                    }
                 }
                 if (!cancelRequested && isActive) {
                     executeSyncForPair(pair)
@@ -511,10 +552,37 @@ class SyncViewModel(
 
         if (!isFileJumpActive && pair.targetType != SyncTargetType.WIFI_DIRECT.name) {
             _bannerNotice.value = "Please enter your FileJump API Token in Settings (gear icon) to sync '${pair.name}' with /SageSaveSync."
+            _transferProgress.value = ActiveTransferProgress(
+                isSyncing = false,
+                currentPairName = pair.name,
+                statusMessage = "Set your FileJump API Token in Settings first"
+            )
+            return@withLock
         }
 
         if (isFileJumpActive) {
-            fileJumpClient.ensureFolderHierarchy(pair.name, "")
+            val ensureRootRes = fileJumpClient.ensureFolderHierarchy(pair.name, "")
+            if (ensureRootRes.isFailure) {
+                val errMsg = ensureRootRes.exceptionOrNull()?.localizedMessage
+                    ?: "Could not create /SageSaveSync/${pair.name} on FileJump"
+                recordAuditLog(
+                    pairId = pair.id,
+                    pairName = pair.name,
+                    level = "ERROR",
+                    transport = transportLabel,
+                    action = "FOLDER_CREATE_FAILED",
+                    fileName = pair.name,
+                    details = "Failed to verify/create '$backendName': $errMsg",
+                    bytesTransferred = 0L
+                )
+                _transferProgress.value = ActiveTransferProgress(
+                    isSyncing = false,
+                    currentPairName = pair.name,
+                    statusMessage = "Folder setup failed: $errMsg"
+                )
+                _bannerNotice.value = "Cannot access $backendName: $errMsg"
+                return@withLock
+            }
         }
 
         _transferProgress.value = ActiveTransferProgress(
@@ -554,6 +622,9 @@ class SyncViewModel(
         var conflictWinsCount = 0
         var unchangedCount = 0
         var failedCount = 0
+        var consecutiveFailures = 0
+        var firstErrorMessage: String? = null
+        var abortedDueToRepeatedErrors = false
         var bytesMoved = 0L
         var cumulativeBytesProcessed = 0L
         var dirtySinceLastCloudCheckpoint = 0
@@ -626,6 +697,10 @@ class SyncViewModel(
         try {
             for (pathKey in allPathKeys) {
                 if (cancelRequested) break
+                if (consecutiveFailures >= 5 && uploadedCount == 0 && downloadedCount == 0) {
+                    abortedDueToRepeatedErrors = true
+                    break
+                }
 
                 processed++
                 val localFile = localMap[pathKey]
@@ -638,6 +713,7 @@ class SyncViewModel(
                 when {
                     // Case 1: Present locally on this device, not yet in FileJump -> Upload to FileJump
                     localFile != null && remoteFile == null -> {
+                        var itemSucceeded = false
                         if (direction != SyncDirection.DOWNLOAD_ONLY) {
                             val uploadRes = uploadLocalItemToFileJump(
                                 pairFolderName = pair.name,
@@ -650,6 +726,8 @@ class SyncViewModel(
                                 }
                             )
                             uploadRes.onSuccess { (uploadedRecord, storageSummary) ->
+                                itemSucceeded = true
+                                consecutiveFailures = 0
                                 updatedFilesForPair[pathKey] = uploadedRecord
                                 lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
                                 uploadedCount++
@@ -675,6 +753,10 @@ class SyncViewModel(
                             }.onFailure { err ->
                                 if (!cancelRequested) {
                                     failedCount++
+                                    consecutiveFailures++
+                                    if (firstErrorMessage == null) {
+                                        firstErrorMessage = err.localizedMessage ?: err.message ?: "Upload failed"
+                                    }
                                     updatedFilesForPair.remove(pathKey)
                                     recordAuditLog(
                                         pairId = pair.id,
@@ -688,13 +770,18 @@ class SyncViewModel(
                                     )
                                 }
                             }
+                        } else {
+                            itemSucceeded = true
                         }
-                        cumulativeBytesProcessed += itemTargetBytes
+                        if (itemSucceeded) {
+                            cumulativeBytesProcessed += itemTargetBytes
+                        }
                         updateLiveByteProgress(displayFile, processed, 0L)
                     }
 
                     // Case 2: Present remotely in FileJump, missing locally on THIS device -> Download & create at exact same path!
                     localFile == null && remoteFile != null -> {
+                        var itemSucceeded = false
                         if (direction != SyncDirection.UPLOAD_ONLY) {
                             val isDir = remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
                                 remoteFile.contentPreview.startsWith(WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX)
@@ -720,6 +807,8 @@ class SyncViewModel(
                             }
 
                             if (written != null) {
+                                itemSucceeded = true
+                                consecutiveFailures = 0
                                 val resolvedHash = if (remoteFile.sha256Hash.startsWith("FJ_") && !written.isDirectory) {
                                     written.sha256Hash
                                 } else {
@@ -757,6 +846,10 @@ class SyncViewModel(
                                 )
                             } else if (!cancelRequested) {
                                 failedCount++
+                                consecutiveFailures++
+                                if (firstErrorMessage == null) {
+                                    firstErrorMessage = "Failed to download '${remoteFile.relativePath}' from $backendName"
+                                }
                                 recordAuditLog(
                                     pairId = pair.id,
                                     pairName = pair.name,
@@ -768,13 +861,18 @@ class SyncViewModel(
                                     bytesTransferred = 0L
                                 )
                             }
+                        } else {
+                            itemSucceeded = true
                         }
-                        cumulativeBytesProcessed += itemTargetBytes
+                        if (itemSucceeded) {
+                            cumulativeBytesProcessed += itemTargetBytes
+                        }
                         updateLiveByteProgress(displayFile, processed, 0L)
                     }
 
                     // Case 3: Exists both locally and remotely -> Skip if identical, or replace with the latest version in-place!
                     localFile != null && remoteFile != null -> {
+                        var itemSucceeded = false
                         val prevWatched = previousWatchedMap[pathKey]
                         val lastSyncedHash = prevWatched?.sha256Hash
                             ?: lastMaterializedHashPerFile["${pair.id}:$pathKey"]
@@ -791,17 +889,24 @@ class SyncViewModel(
                                     localItem = localFile,
                                     version = remoteFile.version
                                 ).onSuccess { (mirrored, _) ->
+                                    itemSucceeded = true
+                                    consecutiveFailures = 0
                                     updatedFilesForPair[pathKey] = mirrored
                                     uploadedCount++
                                     dirtySinceLastCloudCheckpoint++
                                     saveLocalCheckpoint()
-                                }.onFailure {
+                                }.onFailure { err ->
                                     if (!cancelRequested) {
                                         failedCount++
+                                        consecutiveFailures++
+                                        if (firstErrorMessage == null) {
+                                            firstErrorMessage = err.localizedMessage ?: err.message ?: "Folder sync failed"
+                                        }
                                         updatedFilesForPair.remove(pathKey)
                                     }
                                 }
                             } else {
+                                itemSucceeded = true
                                 unchangedCount++
                             }
                             cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
@@ -817,6 +922,8 @@ class SyncViewModel(
                                     updateLiveByteProgress(displayFile, processed, fileBytes)
                                 }
                             ).onSuccess { (mirrored, storageSummary) ->
+                                itemSucceeded = true
+                                consecutiveFailures = 0
                                 updatedFilesForPair[pathKey] = mirrored
                                 lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
                                 uploadedCount++
@@ -838,6 +945,10 @@ class SyncViewModel(
                             }.onFailure { err ->
                                 if (!cancelRequested) {
                                     failedCount++
+                                    consecutiveFailures++
+                                    if (firstErrorMessage == null) {
+                                        firstErrorMessage = err.localizedMessage ?: err.message ?: "Upload failed"
+                                    }
                                     updatedFilesForPair.remove(pathKey)
                                     recordAuditLog(
                                         pairId = pair.id,
@@ -855,9 +966,7 @@ class SyncViewModel(
                             // Smart Identical-File Verification:
                             // 1. If remoteFile already has a SHA-256 hash, compare directly.
                             // 2. If remoteFile has an "FJ_..." placeholder hash (e.g. after an interrupted sync before
-                            //    the manifest was pushed), treat as identical if byte size matches AND either:
-                            //    - localFile's SHA-256 matches our local Room DB's last-synced hash (prevWatched), OR
-                            //    - localFile was not modified after the FileJump upload timestamp.
+                            //    the manifest was pushed), skip only if byte size AND local sync hash match!
                             val effectiveRemoteHash = if (remoteFile.sha256Hash.startsWith("FJ_")) {
                                 val sameSize = localFile.sizeBytes == remoteFile.sizeBytes
                                 val matchesPrevSynced = sameSize && (
@@ -866,10 +975,12 @@ class SyncViewModel(
                                         prevWatched.sha256Hash == localFile.sha256Hash) ||
                                         (!lastSyncedHash.isNullOrBlank() && lastSyncedHash == localFile.sha256Hash)
                                     )
-                                val matchesUploadedSizeAndNotModifiedAfterUpload = sameSize &&
+                                val matchesUntrackedInitialSizeAndTime = sameSize &&
+                                    prevWatched == null &&
+                                    remoteFile.sizeBytes > 0L &&
                                     localFile.lastModifiedEpochMs <= remoteFile.lastModifiedEpochMs + 5000L
 
-                                if (matchesPrevSynced || matchesUploadedSizeAndNotModifiedAfterUpload) {
+                                if (matchesPrevSynced || matchesUntrackedInitialSizeAndTime) {
                                     localFile.sha256Hash
                                 } else {
                                     remoteFile.sha256Hash
@@ -880,6 +991,7 @@ class SyncViewModel(
 
                             if (localFile.sha256Hash == effectiveRemoteHash) {
                                 // Files are identical -> Skip without replacing!
+                                itemSucceeded = true
                                 unchangedCount++
                                 lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}".lowercase()] = effectiveRemoteHash
                                 if (remoteFile.sha256Hash != effectiveRemoteHash) {
@@ -919,6 +1031,8 @@ class SyncViewModel(
                                             updateLiveByteProgress(displayFile, processed, fileBytes)
                                         }
                                     ).onSuccess { (uploadedRecord, storageSummary) ->
+                                        itemSucceeded = true
+                                        consecutiveFailures = 0
                                         updatedFilesForPair[pathKey] = uploadedRecord
                                         lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
                                         conflictWinsCount++
@@ -941,6 +1055,10 @@ class SyncViewModel(
                                     }.onFailure { err ->
                                         if (!cancelRequested) {
                                             failedCount++
+                                            consecutiveFailures++
+                                            if (firstErrorMessage == null) {
+                                                firstErrorMessage = err.localizedMessage ?: err.message ?: "Replace upload failed"
+                                            }
                                             recordAuditLog(
                                                 pairId = pair.id,
                                                 pairName = pair.name,
@@ -964,6 +1082,8 @@ class SyncViewModel(
                                         }
                                     )
                                     if (updatedLocal != null) {
+                                        itemSucceeded = true
+                                        consecutiveFailures = 0
                                         val resolvedHash = updatedLocal.sha256Hash.ifBlank { effectiveRemoteHash }
                                         val writtenBytes = if (updatedLocal.sizeBytes > 0L) updatedLocal.sizeBytes else remoteFile.sizeBytes
                                         updatedFilesForPair[pathKey] = remoteFile.copy(
@@ -990,6 +1110,10 @@ class SyncViewModel(
                                         )
                                     } else if (!cancelRequested) {
                                         failedCount++
+                                        consecutiveFailures++
+                                        if (firstErrorMessage == null) {
+                                            firstErrorMessage = "Failed to download newer '${remoteFile.relativePath}' from $backendName"
+                                        }
                                         recordAuditLog(
                                             pairId = pair.id,
                                             pairName = pair.name,
@@ -1004,7 +1128,9 @@ class SyncViewModel(
                                 }
                             }
                         }
-                        cumulativeBytesProcessed += itemTargetBytes
+                        if (itemSucceeded) {
+                            cumulativeBytesProcessed += itemTargetBytes
+                        }
                         updateLiveByteProgress(displayFile, processed, 0L)
                     }
                 }
@@ -1013,8 +1139,10 @@ class SyncViewModel(
             withContext(NonCancellable) {
                 val finalScan = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
                 val finalBytes = finalScan.sumOf { it.sizeBytes }
+                val allTransfersFailed = failedCount > 0 && uploadedCount == 0 && downloadedCount == 0
                 val finalStatus = when {
                     cancelRequested -> "CANCELED_CHECKPOINT_SAVED"
+                    allTransfersFailed -> "SYNC_FAILED"
                     failedCount > 0 -> "PARTIAL_SYNC ($failedCount retry pending)"
                     conflictWinsCount > 0 -> "CONFLICT_RESOLVED"
                     else -> "SYNCED"
@@ -1040,20 +1168,37 @@ class SyncViewModel(
                     updatedEpochMs = now
                 )
 
-                fileJumpClient.updateAndPushManifest { state ->
-                    val otherPairs = state.pairs.filterNot { it.id == pair.id }
-                    val otherFiles = state.files.filterNot { it.pairId == pair.id }
-                    val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
-                    state.copy(
-                        pairs = otherPairs + updatedPair,
-                        files = otherFiles + updatedFilesForPair.values,
-                        devices = otherDevices + thisDevice
-                    )
+                // Only push .sagesavesync_manifest.json to FileJump when real work succeeded or everything is clean!
+                // Never upload an empty manifest if every file upload failed.
+                val shouldPushCloudManifest = uploadedCount > 0 || downloadedCount > 0 || (failedCount == 0 && !cancelRequested)
+                if (shouldPushCloudManifest) {
+                    fileJumpClient.updateAndPushManifest { state ->
+                        val otherPairs = state.pairs.filterNot { it.id == pair.id }
+                        val otherFiles = state.files.filterNot { it.pairId == pair.id }
+                        val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
+                        state.copy(
+                            pairs = otherPairs + updatedPair,
+                            files = otherFiles + updatedFilesForPair.values,
+                            devices = otherDevices + thisDevice
+                        )
+                    }
+                } else {
+                    fileJumpClient.updateLocalCachedManifestOnly { state ->
+                        val otherPairs = state.pairs.filterNot { it.id == pair.id }
+                        val otherFiles = state.files.filterNot { it.pairId == pair.id }
+                        val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
+                        state.copy(
+                            pairs = otherPairs + updatedPair,
+                            files = otherFiles + updatedFilesForPair.values,
+                            devices = otherDevices + thisDevice
+                        )
+                    }
                 }
 
                 val summary = when {
                     cancelRequested -> "Sync canceled for '$canonicalPath': $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped (checkpoint saved)."
-                    failedCount > 0 -> "Synced '$canonicalPath' ↔ $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped, $failedCount failed (tap Sync to retry)."
+                    allTransfersFailed -> "Sync failed for '${pair.name}' ($failedCount error(s)${if (abortedDueToRepeatedErrors) ", stopped early" else ""}): ${firstErrorMessage ?: "Check Activity Log for details"}."
+                    failedCount > 0 -> "Partial sync for '$canonicalPath': $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped, $failedCount failed (${firstErrorMessage ?: "tap Sync to retry"})."
                     else -> "Synced '$canonicalPath' ↔ $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped, $conflictWinsCount conflict(s) resolved."
                 }
                 _transferProgress.value = ActiveTransferProgress(

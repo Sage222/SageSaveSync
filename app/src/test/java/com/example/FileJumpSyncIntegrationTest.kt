@@ -1,0 +1,593 @@
+package com.example
+
+import android.content.Context
+import android.os.Looper
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import org.robolectric.Shadows.shadowOf
+import com.example.data.ConflictPolicy
+import com.example.data.FileJumpClient
+import com.example.data.LocalSyncDatabase
+import com.example.data.SyncDirection
+import com.example.data.SyncPair
+import com.example.data.SyncTargetType
+import com.example.data.WifiDirectAndFileEngine
+import com.example.ui.SyncViewModel
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class FileJumpSyncIntegrationTest {
+
+    private lateinit var context: Context
+    private lateinit var db: LocalSyncDatabase
+    private lateinit var tempRoot: File
+    private lateinit var mockServer: FakeFileJumpServer
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        context.getSharedPreferences("sagesavesync_filejump_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        db = Room.inMemoryDatabaseBuilder(context, LocalSyncDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        tempRoot = File(context.cacheDir, "sync_test_${System.nanoTime()}").apply { mkdirs() }
+        mockServer = FakeFileJumpServer()
+        mockServer.start()
+    }
+
+    @After
+    fun tearDown() {
+        mockServer.stop()
+        db.close()
+        tempRoot.deleteRecursively()
+    }
+
+    private suspend fun waitUntilSyncIdle(vm: SyncViewModel, timeoutMs: Long = 20_000L) {
+        val start = System.currentTimeMillis()
+        // Pump main looper so viewModelScope.launch starts immediately
+        shadowOf(Looper.getMainLooper()).idle()
+        var started = vm.transferProgress.value.isSyncing
+        while (!started && System.currentTimeMillis() - start < 2_000L) {
+            delay(25L)
+            shadowOf(Looper.getMainLooper()).idle()
+            started = vm.transferProgress.value.isSyncing || vm.bannerNotice.value != null
+        }
+        while (vm.transferProgress.value.isSyncing && System.currentTimeMillis() - start < timeoutMs) {
+            delay(25L)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        repeat(5) {
+            delay(25L)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun `full upload of 22 files and nested subfolders skips identical on second sync and overwrites modified in-place`() = runBlocking {
+        val client = FileJumpClient(context, baseUrl = mockServer.baseUrl)
+        val engine = WifiDirectAndFileEngine(context)
+        val vm = SyncViewModel(db.localSyncDao(), engine, client)
+        client.saveApiTokenLocally("test_valid_token_123456")
+
+        // Create local folder with 22 files (>15 Laravel page size!) and nested subfolders
+        val localPairDir = File(tempRoot, "DOS Games").apply { mkdirs() }
+        val subDir1 = File(localPairDir, "DOOM").apply { mkdirs() }
+        val subDir2 = File(subDir1, "SAVES").apply { mkdirs() }
+
+        val expectedContents = mutableMapOf<String, ByteArray>()
+        for (i in 1..18) {
+            val f = File(localPairDir, "file_%02d.dat".format(i))
+            val bytes = "Content for root file $i - ${"A".repeat(i * 128)}".toByteArray()
+            f.writeBytes(bytes)
+            expectedContents["file_%02d.dat".format(i)] = bytes
+        }
+        val testTxt = File(localPairDir, "test.txt")
+        testTxt.writeText("Version 1 original text")
+        expectedContents["test.txt"] = testTxt.readBytes()
+
+        val wadFile = File(subDir1, "DOOM.WAD")
+        val wadBytes = ByteArray(200_000) { (it % 251).toByte() }
+        wadFile.writeBytes(wadBytes)
+        expectedContents["DOOM/DOOM.WAD"] = wadBytes
+
+        val saveFile = File(subDir2, "slot1.sav")
+        val saveBytes = "SAVEGAME_SLOT_1_V1".toByteArray()
+        saveFile.writeBytes(saveBytes)
+        expectedContents["DOOM/SAVES/slot1.sav"] = saveBytes
+
+        val pair = SyncPair(
+            id = engine.buildCanonicalPairId(localPairDir.absolutePath),
+            name = engine.extractRelativeStoragePath(localPairDir.absolutePath),
+            localUri = localPairDir.absolutePath,
+            targetType = SyncTargetType.HYBRID.name,
+            conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+            syncDirection = SyncDirection.TWO_WAY.name,
+            autoSync = false,
+            includeSubfolders = true
+        )
+
+        // 1. FIRST SYNC: Upload all 21 files + 2 subfolders to empty FileJump
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        val uploadedFiles = mockServer.getNonManifestFiles()
+        assertEquals(
+            "Expected all 21 actual files uploaded to FileJump (banner=${vm.bannerNotice.value})",
+            21,
+            uploadedFiles.size
+        )
+        // Verify binary streaming fidelity of 200 KB file
+        val remoteWad = uploadedFiles.firstOrNull { it.name == "DOOM.WAD" }
+        assertNotNull("DOOM.WAD should exist on FileJump", remoteWad)
+        assertArrayEquals("Streamed bytes must match original DOOM.WAD", wadBytes, remoteWad!!.bytes)
+
+        val uploadsAfterFirstSync = mockServer.uploadPostCount.get()
+        assertTrue("Banner should report success: ${vm.bannerNotice.value}", vm.bannerNotice.value?.contains("23 uploaded") == true)
+
+        // 2. SECOND SYNC (no changes): Must skip ALL 21 identical files and perform ZERO non-manifest uploads!
+        mockServer.nonManifestUploadCount.set(0)
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        assertEquals(
+            "Second sync with identical files must upload 0 files (banner=${vm.bannerNotice.value})",
+            0,
+            mockServer.nonManifestUploadCount.get()
+        )
+        assertTrue(
+            "Banner should report identical skipped: ${vm.bannerNotice.value}",
+            vm.bannerNotice.value?.contains("identical skipped") == true
+        )
+
+        // 3. MODIFY test.txt locally (newer timestamp) -> Must replace IN-PLACE without "test (1).txt"!
+        delay(20L)
+        testTxt.writeText("Version 2 UPDATED content!!")
+        testTxt.setLastModified(System.currentTimeMillis() + 10_000L)
+        mockServer.nonManifestUploadCount.set(0)
+
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        assertEquals("Only modified test.txt should be uploaded", 1, mockServer.nonManifestUploadCount.get())
+        val testEntries = mockServer.getNonManifestFiles().filter { it.name.startsWith("test", ignoreCase = true) }
+        assertEquals("Must have exactly 1 test.txt (no test (1).txt duplicate)", 1, testEntries.size)
+        assertEquals("test.txt", testEntries.first().name)
+        assertEquals("Version 2 UPDATED content!!", String(testEntries.first().bytes))
+
+        // 4. DELETE local save file -> Pressing Sync must re-download it from FileJump!
+        assertTrue(saveFile.delete())
+        assertFalse(saveFile.exists())
+
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        assertTrue("Deleted local file must be re-downloaded from FileJump", saveFile.exists())
+        assertArrayEquals(saveBytes, saveFile.readBytes())
+        assertTrue("First sync had > 21 posts: $uploadsAfterFirstSync", uploadsAfterFirstSync >= 21)
+    }
+
+    @Test
+    fun `handles strict per_page 422 rejection and still syncs all files across multiple 15-item pages`() = runBlocking {
+        mockServer.rejectPerPageParam = true
+        mockServer.pageSize = 15
+
+        val client = FileJumpClient(context, baseUrl = mockServer.baseUrl)
+        val engine = WifiDirectAndFileEngine(context)
+        val vm = SyncViewModel(db.localSyncDao(), engine, client)
+        client.saveApiTokenLocally("test_valid_token_123456")
+
+        val localPairDir = File(tempRoot, "StrictPaginationFolder").apply { mkdirs() }
+        for (i in 1..20) {
+            File(localPairDir, "item_%02d.txt".format(i)).writeText("Payload #$i")
+        }
+
+        val pair = SyncPair(
+            id = engine.buildCanonicalPairId(localPairDir.absolutePath),
+            name = engine.extractRelativeStoragePath(localPairDir.absolutePath),
+            localUri = localPairDir.absolutePath,
+            targetType = SyncTargetType.HYBRID.name,
+            conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+            syncDirection = SyncDirection.TWO_WAY.name,
+            autoSync = false,
+            includeSubfolders = true
+        )
+
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        assertEquals(
+            "All 20 files must upload even when server returns HTTP 422 for per_page",
+            20,
+            mockServer.getNonManifestFiles().size
+        )
+
+        // Second sync must fetch page 1 (15 items) AND page 2 (5 items) and skip all 20
+        mockServer.nonManifestUploadCount.set(0)
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+        assertEquals("All 20 files across 2 pages must be recognized and skipped", 0, mockServer.nonManifestUploadCount.get())
+    }
+
+    @Test
+    fun `when FileJump fails uploads, SyncViewModel does NOT upload empty manifest and surfaces exact error`() = runBlocking {
+        mockServer.failAllFileUploadsWith500 = true
+
+        val client = FileJumpClient(context, baseUrl = mockServer.baseUrl)
+        val engine = WifiDirectAndFileEngine(context)
+        val vm = SyncViewModel(db.localSyncDao(), engine, client)
+        client.saveApiTokenLocally("test_valid_token_123456")
+
+        val localPairDir = File(tempRoot, "FailingFolder").apply { mkdirs() }
+        for (i in 1..8) {
+            File(localPairDir, "fail_%02d.bin".format(i)).writeBytes(ByteArray(4096) { i.toByte() })
+        }
+
+        val pair = SyncPair(
+            id = engine.buildCanonicalPairId(localPairDir.absolutePath),
+            name = engine.extractRelativeStoragePath(localPairDir.absolutePath),
+            localUri = localPairDir.absolutePath,
+            targetType = SyncTargetType.HYBRID.name,
+            conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+            syncDirection = SyncDirection.TWO_WAY.name,
+            autoSync = false,
+            includeSubfolders = true
+        )
+
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        // Must NOT have uploaded manifest when all files failed
+        val manifestOnServer = mockServer.files.values.firstOrNull { it.name == ".sagesavesync_manifest.json" }
+        assertEquals("Manifest must NOT be pushed when all uploads failed", null, manifestOnServer)
+        val notice = vm.bannerNotice.value.orEmpty()
+        assertTrue("Banner must show failure & HTTP 500 reason, got: $notice", notice.contains("failed", ignoreCase = true) && notice.contains("500"))
+        assertEquals("Transferred bytes must remain 0 on complete failure", 0L, vm.transferProgress.value.transferredBytes)
+    }
+
+    /**
+     * Lightweight in-process FileJump REST API v1 test server supporting:
+     * - GET /api/v1/folders (paginated, optional parent_id filter)
+     * - POST /api/v1/folders (name, parent_id)
+     * - GET /api/v1/files (paginated, folder_id filter)
+     * - POST /api/v1/files (multipart file + folder_id, optional auto-numbering simulation)
+     * - PUT /api/v1/files/{id} (rename)
+     * - DELETE /api/v1/files/{id} (delete)
+     * - GET /api/v1/files/{id}/download (binary download)
+     */
+    private class FakeFileJumpServer {
+        data class FolderRec(val id: Int, val name: String, val parentId: Int?)
+        data class FileRec(val id: Int, var name: String, val folderId: Int?, val bytes: ByteArray, val updatedAt: String)
+
+        private val nextId = AtomicInteger(100)
+        val folders = ConcurrentHashMap<Int, FolderRec>()
+        val files = ConcurrentHashMap<Int, FileRec>()
+        val uploadPostCount = AtomicInteger(0)
+        val nonManifestUploadCount = AtomicInteger(0)
+
+        @Volatile var rejectPerPageParam: Boolean = false
+        @Volatile var pageSize: Int = 100
+        @Volatile var failAllFileUploadsWith500: Boolean = false
+
+        private var server: HttpServer? = null
+        var baseUrl: String = ""
+            private set
+
+        fun getNonManifestFiles(): List<FileRec> =
+            files.values.filter { !it.name.equals(".sagesavesync_manifest.json", ignoreCase = true) }
+
+        fun start() {
+            val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            s.createContext("/api/v1/") { exchange ->
+                try {
+                    handle(exchange)
+                } catch (e: Exception) {
+                    sendJson(exchange, 500, """{"error":"${e.message}"}""")
+                }
+            }
+            s.start()
+            server = s
+            baseUrl = "http://127.0.0.1:${s.address.port}/api/v1"
+        }
+
+        fun stop() {
+            server?.stop(0)
+        }
+
+        private fun parseQuery(query: String?): Map<String, String> {
+            if (query.isNullOrBlank()) return emptyMap()
+            return query.split("&").mapNotNull { part ->
+                val idx = part.indexOf('=')
+                if (idx <= 0) null else part.substring(0, idx) to part.substring(idx + 1)
+            }.toMap()
+        }
+
+        private fun handle(ex: HttpExchange) {
+            val auth = ex.requestHeaders.getFirst("Authorization").orEmpty()
+            if (!auth.startsWith("Bearer ")) {
+                sendJson(ex, 401, """{"message":"Unauthenticated"}""")
+                return
+            }
+
+            val path = ex.requestURI.path.removePrefix("/api/v1")
+            val query = parseQuery(ex.requestURI.rawQuery)
+            val method = ex.requestMethod.uppercase()
+
+            if (method == "GET" && rejectPerPageParam && query.containsKey("per_page")) {
+                sendJson(ex, 422, """{"message":"The per_page field is not supported."}""")
+                return
+            }
+
+            when {
+                method == "GET" && path == "/folders" -> {
+                    val parentFilter = query["parent_id"]?.toIntOrNull()
+                    val all = folders.values
+                        .filter { if (parentFilter != null) it.parentId == parentFilter else true }
+                        .sortedBy { it.id }
+                    val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+                    val perPage = (query["per_page"]?.toIntOrNull() ?: pageSize).coerceAtMost(pageSize)
+                    val totalPages = ((all.size + perPage - 1) / perPage).coerceAtLeast(1)
+                    val slice = all.drop((page - 1) * perPage).take(perPage)
+                    val arr = JSONArray()
+                    slice.forEach { f ->
+                        arr.put(
+                            JSONObject().apply {
+                                put("id", f.id)
+                                put("name", f.name)
+                                put("parent_id", f.parentId ?: JSONObject.NULL)
+                                put("type", "folder")
+                                put("updated_at", "2026-01-01T00:00:00Z")
+                            }
+                        )
+                    }
+                    val resp = JSONObject().apply {
+                        put("data", arr)
+                        put("current_page", page)
+                        put("last_page", totalPages)
+                    }
+                    sendJson(ex, 200, resp.toString())
+                }
+
+                method == "POST" && path == "/folders" -> {
+                    val bodyStr = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+                    val obj = JSONObject(bodyStr)
+                    val name = obj.optString("name", "").trim()
+                    val parentId = if (obj.has("parent_id") && !obj.isNull("parent_id")) {
+                        obj.optInt("parent_id")
+                    } else null
+                    val existing = folders.values.firstOrNull {
+                        it.parentId == parentId && it.name.equals(name, ignoreCase = true)
+                    }
+                    if (existing != null) {
+                        sendJson(ex, 422, """{"message":"Folder already exists"}""")
+                        return
+                    }
+                    val created = FolderRec(nextId.incrementAndGet(), name, parentId)
+                    folders[created.id] = created
+                    val resp = JSONObject().apply {
+                        put(
+                            "data",
+                            JSONObject().apply {
+                                put("id", created.id)
+                                put("name", created.name)
+                                put("parent_id", created.parentId ?: JSONObject.NULL)
+                            }
+                        )
+                    }
+                    sendJson(ex, 201, resp.toString())
+                }
+
+                method == "GET" && path == "/files" -> {
+                    val folderFilter = query["folder_id"]?.toIntOrNull()
+                    val all = files.values
+                        .filter { if (folderFilter != null) it.folderId == folderFilter else true }
+                        .sortedBy { it.id }
+                    val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+                    val perPage = (query["per_page"]?.toIntOrNull() ?: pageSize).coerceAtMost(pageSize)
+                    val totalPages = ((all.size + perPage - 1) / perPage).coerceAtLeast(1)
+                    val slice = all.drop((page - 1) * perPage).take(perPage)
+                    val arr = JSONArray()
+                    slice.forEach { f ->
+                        arr.put(
+                            JSONObject().apply {
+                                put("id", f.id)
+                                put("name", f.name)
+                                put("parent_id", JSONObject.NULL) // Intentional test for dual parent_id:null + folder_id:X!
+                                put("folder_id", f.folderId ?: JSONObject.NULL)
+                                put("size", f.bytes.size)
+                                put("mime_type", "application/octet-stream")
+                                put("updated_at", f.updatedAt)
+                            }
+                        )
+                    }
+                    val resp = JSONObject().apply {
+                        put("data", arr)
+                        put("current_page", page)
+                        put("last_page", totalPages)
+                    }
+                    sendJson(ex, 200, resp.toString())
+                }
+
+                method == "POST" && path == "/files" -> {
+                    val contentType = ex.requestHeaders.getFirst("Content-Type").orEmpty()
+                    val rawBody = ex.requestBody.readBytes()
+                    if (failAllFileUploadsWith500) {
+                        sendJson(ex, 500, """{"message":"Simulated FileJump storage error"}""")
+                        return
+                    }
+                    val parsed = parseMultipart(contentType, rawBody)
+                    val folderId = parsed.fields["folder_id"]?.toIntOrNull()
+                    var fileName = parsed.fileName ?: "uploaded.bin"
+                    val fileBytes = parsed.fileBytes ?: ByteArray(0)
+
+                    // Simulate FileJump auto-numbering if duplicate name still exists in folder
+                    val hasCollision = files.values.any {
+                        it.folderId == folderId && it.name.equals(fileName, ignoreCase = true)
+                    }
+                    if (hasCollision) {
+                        val dot = fileName.lastIndexOf('.')
+                        fileName = if (dot > 0) {
+                            "${fileName.substring(0, dot)} (1)${fileName.substring(dot)}"
+                        } else {
+                            "$fileName (1)"
+                        }
+                    }
+
+                    val rec = FileRec(
+                        id = nextId.incrementAndGet(),
+                        name = fileName,
+                        folderId = folderId,
+                        bytes = fileBytes,
+                        updatedAt = "2026-01-01T00:00:00Z"
+                    )
+                    files[rec.id] = rec
+                    uploadPostCount.incrementAndGet()
+                    if (!fileName.equals(".sagesavesync_manifest.json", ignoreCase = true)) {
+                        nonManifestUploadCount.incrementAndGet()
+                    }
+                    val resp = JSONObject().apply {
+                        put(
+                            "data",
+                            JSONObject().apply {
+                                put("id", rec.id)
+                                put("name", rec.name)
+                                put("folder_id", rec.folderId ?: JSONObject.NULL)
+                                put("size", rec.bytes.size)
+                            }
+                        )
+                    }
+                    sendJson(ex, 201, resp.toString())
+                }
+
+                method == "DELETE" && path.startsWith("/files/") -> {
+                    val id = path.removePrefix("/files/").toIntOrNull()
+                    if (id != null && files.remove(id) != null) {
+                        sendJson(ex, 200, """{"success":true}""")
+                    } else {
+                        sendJson(ex, 404, """{"message":"Not found"}""")
+                    }
+                }
+
+                method == "PUT" && path.startsWith("/files/") -> {
+                    val id = path.removePrefix("/files/").toIntOrNull()
+                    val rec = id?.let { files[it] }
+                    if (rec == null) {
+                        sendJson(ex, 404, """{"message":"Not found"}""")
+                    } else {
+                        val body = JSONObject(ex.requestBody.readBytes().toString(Charsets.UTF_8))
+                        val newName = body.optString("name", rec.name)
+                        rec.name = newName
+                        sendJson(ex, 200, """{"data":{"id":${rec.id},"name":"${rec.name}"}}""")
+                    }
+                }
+
+                method == "GET" && path.startsWith("/files/") && path.endsWith("/download") -> {
+                    val id = path.removePrefix("/files/").removeSuffix("/download").toIntOrNull()
+                    val rec = id?.let { files[it] }
+                    if (rec == null) {
+                        sendJson(ex, 404, """{"message":"Not found"}""")
+                    } else {
+                        ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                        ex.sendResponseHeaders(200, rec.bytes.size.toLong())
+                        ex.responseBody.use { it.write(rec.bytes) }
+                    }
+                }
+
+                else -> sendJson(ex, 404, """{"message":"Unknown endpoint $method $path"}""")
+            }
+        }
+
+        private data class ParsedMultipart(
+            val fields: Map<String, String>,
+            val fileName: String?,
+            val fileBytes: ByteArray?
+        )
+
+        private fun parseMultipart(contentType: String, body: ByteArray): ParsedMultipart {
+            val boundary = contentType.substringAfter("boundary=", "").trim().trim('"')
+            val delimiter = "--$boundary".toByteArray(Charsets.ISO_8859_1)
+            val fields = mutableMapOf<String, String>()
+            var fileName: String? = null
+            var fileBytes: ByteArray? = null
+
+            val parts = splitByBytes(body, delimiter)
+            for (part in parts) {
+                if (part.size < 4) continue
+                val headerEnd = indexOfBytes(part, "\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                if (headerEnd < 0) continue
+                val headersStr = String(part, 0, headerEnd, Charsets.UTF_8)
+                var contentStart = headerEnd + 4
+                var contentEnd = part.size
+                if (contentEnd >= 2 && part[contentEnd - 2] == '\r'.code.toByte() && part[contentEnd - 1] == '\n'.code.toByte()) {
+                    contentEnd -= 2
+                }
+                if (contentStart > contentEnd) continue
+                val content = part.copyOfRange(contentStart, contentEnd)
+                val nameMatch = Regex("""name="([^"]+)"""").find(headersStr)
+                val fieldName = nameMatch?.groupValues?.get(1) ?: continue
+                val fileMatch = Regex("""filename="([^"]+)"""").find(headersStr)
+                if (fileMatch != null) {
+                    fileName = fileMatch.groupValues[1]
+                    fileBytes = content
+                } else {
+                    fields[fieldName] = String(content, Charsets.UTF_8)
+                }
+            }
+            return ParsedMultipart(fields, fileName, fileBytes)
+        }
+
+        private fun indexOfBytes(data: ByteArray, pattern: ByteArray, fromIndex: Int = 0): Int {
+            outer@ for (i in fromIndex..(data.size - pattern.size)) {
+                for (j in pattern.indices) {
+                    if (data[i + j] != pattern[j]) continue@outer
+                }
+                return i
+            }
+            return -1
+        }
+
+        private fun splitByBytes(data: ByteArray, delim: ByteArray): List<ByteArray> {
+            val res = mutableListOf<ByteArray>()
+            var start = 0
+            while (true) {
+                val idx = indexOfBytes(data, delim, start)
+                if (idx < 0) break
+                if (idx > start) {
+                    res.add(data.copyOfRange(start, idx))
+                }
+                start = idx + delim.size
+                if (start + 2 <= data.size && data[start] == '\r'.code.toByte() && data[start + 1] == '\n'.code.toByte()) {
+                    start += 2
+                }
+            }
+            return res
+        }
+
+        private fun sendJson(ex: HttpExchange, status: Int, json: String) {
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+    }
+}
