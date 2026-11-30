@@ -78,6 +78,15 @@ class WifiDirectAndFileEngine(private val context: Context) {
     private var p2pReceiver: BroadcastReceiver? = null
     private var serverSocket: ServerSocket? = null
 
+    private data class CachedHashEntry(
+        val sizeBytes: Long,
+        val lastModifiedEpochMs: Long,
+        val sha256Hash: String,
+        val contentPreview: String
+    )
+
+    private val fileHashCache = java.util.concurrent.ConcurrentHashMap<String, CachedHashEntry>()
+
     private val _wifiState = MutableStateFlow(
         WifiDirectState(localIpAddress = resolveLocalIpv4Address())
     )
@@ -367,29 +376,99 @@ class WifiDirectAndFileEngine(private val context: Context) {
 
     private fun scanLocalFile(file: File, rootDir: File): ScannedFileItem {
         val relPath = file.relativeTo(rootDir).path.replace("\\", "/").ifBlank { file.name }
-        val bytes = try {
-            if (file.length() <= MAX_TOTAL_SYNC_FILE_BYTES) {
-                file.readBytes()
-            } else {
-                file.inputStream().use { it.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES) }
+        val fileLen = file.length()
+        val fileLastMod = file.lastModified()
+        val absPath = file.absolutePath
+
+        val cached = fileHashCache[absPath]
+        if (cached != null && cached.sizeBytes == fileLen && cached.lastModifiedEpochMs == fileLastMod && cached.sha256Hash.isNotBlank()) {
+            return ScannedFileItem(
+                relativePath = relPath,
+                fileName = file.name,
+                mimeType = guessMimeType(file.name),
+                sizeBytes = fileLen,
+                lastModifiedEpochMs = fileLastMod,
+                sha256Hash = cached.sha256Hash,
+                localUriOrPath = absPath,
+                contentPreview = cached.contentPreview,
+                isDirectory = false,
+                rawBytes = ByteArray(0)
+            )
+        }
+
+        val (sha256, previewSlice) = try {
+            file.inputStream().use { stream ->
+                computeStreamingSha256AndPreview(stream)
             }
         } catch (_: Exception) {
-            ByteArray(0)
+            computeSha256(ByteArray(0)) to ByteArray(0)
         }
-        val sha256 = computeSha256(bytes)
-        val encodedPayload = encodePayloadEnvelope(bytes = bytes)
+        val encodedPayload = encodePayloadEnvelope(bytes = previewSlice)
+        fileHashCache[absPath] = CachedHashEntry(
+            sizeBytes = fileLen,
+            lastModifiedEpochMs = fileLastMod,
+            sha256Hash = sha256,
+            contentPreview = encodedPayload
+        )
         return ScannedFileItem(
             relativePath = relPath,
             fileName = file.name,
             mimeType = guessMimeType(file.name),
-            sizeBytes = file.length(),
-            lastModifiedEpochMs = file.lastModified(),
+            sizeBytes = fileLen,
+            lastModifiedEpochMs = fileLastMod,
             sha256Hash = sha256,
-            localUriOrPath = file.absolutePath,
+            localUriOrPath = absPath,
             contentPreview = encodedPayload,
             isDirectory = false,
-            rawBytes = bytes
+            rawBytes = ByteArray(0)
         )
+    }
+
+    private fun computeStreamingSha256AndPreview(
+        inputStream: java.io.InputStream,
+        maxPreviewBytes: Int = 512
+    ): Pair<String, ByteArray> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        val previewOut = java.io.ByteArrayOutputStream(minOf(maxPreviewBytes, 512))
+        var totalRead = 0L
+        while (true) {
+            val read = inputStream.read(buffer)
+            if (read <= 0) break
+            digest.update(buffer, 0, read)
+            if (previewOut.size() < maxPreviewBytes) {
+                val toCopy = minOf(read, maxPreviewBytes - previewOut.size())
+                previewOut.write(buffer, 0, toCopy)
+            }
+            totalRead += read
+        }
+        val hashHex = digest.digest().joinToString("") { "%02x".format(it) }
+        return hashHex to previewOut.toByteArray()
+    }
+
+    /**
+     * Opens a streaming `InputStream` for any local file path or SAF `content://` URI
+     * so large multi-hundred-megabyte files can be streamed directly to FileJump without
+     * loading the entire file into a `ByteArray` in RAM.
+     */
+    fun openInputStreamForLocalItem(localUriOrPath: String): java.io.InputStream? {
+        val trimmed = localUriOrPath.trim()
+        if (trimmed.isBlank()) return null
+        return try {
+            if (trimmed.startsWith("content://")) {
+                appContext.contentResolver.openInputStream(Uri.parse(trimmed))
+            } else {
+                val f = File(trimmed)
+                if (f.exists() && f.isFile) {
+                    f.inputStream()
+                } else {
+                    val canonical = File(resolveToCanonicalStoragePath(trimmed))
+                    if (canonical.exists() && canonical.isFile) canonical.inputStream() else null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun scanSingleSafDocument(uri: Uri): ScannedFileItem? {
@@ -420,14 +499,13 @@ class WifiDirectAndFileEngine(private val context: Context) {
             Log.w("FileEngine", "Failed reading single SAF document metadata: ${e.message}")
         }
 
-        val bytes = try {
-            resolver.openInputStream(uri)?.use { it.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES) } ?: ByteArray(0)
+        val (sha256, previewSlice) = try {
+            resolver.openInputStream(uri)?.use { computeStreamingSha256AndPreview(it) }
+                ?: (computeSha256(ByteArray(0)) to ByteArray(0))
         } catch (_: Exception) {
-            ByteArray(0)
+            computeSha256(ByteArray(0)) to ByteArray(0)
         }
-        if (sizeBytes <= 0L) sizeBytes = bytes.size.toLong()
-        val sha256 = computeSha256(bytes)
-        val encodedPayload = encodePayloadEnvelope(bytes = bytes)
+        val encodedPayload = encodePayloadEnvelope(bytes = previewSlice)
 
         return ScannedFileItem(
             relativePath = displayName,
@@ -439,7 +517,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
             localUriOrPath = uri.toString(),
             contentPreview = encodedPayload,
             isDirectory = false,
-            rawBytes = bytes
+            rawBytes = ByteArray(0)
         )
     }
 
@@ -472,7 +550,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
                     val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
                     val modCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                    while (cursor.moveToNext() && results.size < 250) {
+                    while (cursor.moveToNext()) {
                         val docId = cursor.getString(idCol) ?: continue
                         val name = cursor.getString(nameCol) ?: docId.substringAfterLast('/')
                         val mime = cursor.getString(mimeCol) ?: guessMimeType(name)
@@ -480,9 +558,9 @@ class WifiDirectAndFileEngine(private val context: Context) {
                         val lastMod = if (cursor.isNull(modCol)) System.currentTimeMillis() else cursor.getLong(modCol)
                         val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        val docUriStr = docUri.toString()
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            // Record subfolder entry itself so Device 2 creates the subfolder even if empty!
                             results.add(
                                 ScannedFileItem(
                                     relativePath = relPath,
@@ -491,7 +569,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
                                     sizeBytes = 0L,
                                     lastModifiedEpochMs = lastMod,
                                     sha256Hash = "DIR_${relPath.hashCode()}",
-                                    localUriOrPath = docUri.toString(),
+                                    localUriOrPath = docUriStr,
                                     contentPreview = "$FOLDER_PAYLOAD_PREFIX$relPath",
                                     isDirectory = true,
                                     rawBytes = ByteArray(0)
@@ -501,29 +579,52 @@ class WifiDirectAndFileEngine(private val context: Context) {
                                 traverse(docId, relPath)
                             }
                         } else {
-                            val bytes = try {
-                                resolver.openInputStream(docUri)?.use { stream ->
-                                    stream.readNBytes(MAX_TOTAL_SYNC_FILE_BYTES)
-                                } ?: ByteArray(0)
-                            } catch (_: Exception) {
-                                ByteArray(0)
-                            }
-                            val sha = computeSha256(bytes)
-                            val encodedPayload = encodePayloadEnvelope(bytes = bytes)
-                            results.add(
-                                ScannedFileItem(
-                                    relativePath = relPath,
-                                    fileName = name,
-                                    mimeType = mime,
-                                    sizeBytes = if (size > 0L) size else bytes.size.toLong(),
+                            val cached = fileHashCache[docUriStr]
+                            if (cached != null && cached.sizeBytes == size && cached.lastModifiedEpochMs == lastMod && cached.sha256Hash.isNotBlank()) {
+                                results.add(
+                                    ScannedFileItem(
+                                        relativePath = relPath,
+                                        fileName = name,
+                                        mimeType = mime,
+                                        sizeBytes = size,
+                                        lastModifiedEpochMs = lastMod,
+                                        sha256Hash = cached.sha256Hash,
+                                        localUriOrPath = docUriStr,
+                                        contentPreview = cached.contentPreview,
+                                        isDirectory = false,
+                                        rawBytes = ByteArray(0)
+                                    )
+                                )
+                            } else {
+                                val (sha, previewSlice) = try {
+                                    resolver.openInputStream(docUri)?.use { stream ->
+                                        computeStreamingSha256AndPreview(stream)
+                                    } ?: (computeSha256(ByteArray(0)) to ByteArray(0))
+                                } catch (_: Exception) {
+                                    computeSha256(ByteArray(0)) to ByteArray(0)
+                                }
+                                val encodedPayload = encodePayloadEnvelope(bytes = previewSlice)
+                                fileHashCache[docUriStr] = CachedHashEntry(
+                                    sizeBytes = size,
                                     lastModifiedEpochMs = lastMod,
                                     sha256Hash = sha,
-                                    localUriOrPath = docUri.toString(),
-                                    contentPreview = encodedPayload,
-                                    isDirectory = false,
-                                    rawBytes = bytes
+                                    contentPreview = encodedPayload
                                 )
-                            )
+                                results.add(
+                                    ScannedFileItem(
+                                        relativePath = relPath,
+                                        fileName = name,
+                                        mimeType = mime,
+                                        sizeBytes = size,
+                                        lastModifiedEpochMs = lastMod,
+                                        sha256Hash = sha,
+                                        localUriOrPath = docUriStr,
+                                        contentPreview = encodedPayload,
+                                        isDirectory = false,
+                                        rawBytes = ByteArray(0)
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -670,6 +771,143 @@ class WifiDirectAndFileEngine(private val context: Context) {
             Log.e("FileEngine", "Fallback write also failed for $relativePath", e2)
             return@withContext null
         }
+    }
+
+    /**
+     * Streams an incoming HTTP `InputStream` directly to the target local file on disk (or SAF tree)
+     * in 64 KB chunks so files of any size (hundreds of megabytes or gigabytes) can be downloaded
+     * from FileJump without loading the entire file into RAM.
+     */
+    suspend fun writeLocalStreamToFile(
+        pairLocalUriOrPath: String,
+        relativePath: String,
+        fileName: String,
+        mimeType: String,
+        inputStream: java.io.InputStream,
+        targetLastModifiedEpochMs: Long
+    ): ScannedFileItem? = withContext(Dispatchers.IO) {
+        val canonicalBase = resolveToCanonicalStoragePath(pairLocalUriOrPath)
+        val rootDir = File(canonicalBase)
+        val cleanRelPath = relativePath.trimStart('/').ifBlank { fileName }
+        val buffer = ByteArray(64 * 1024)
+
+        try {
+            if (!rootDir.exists()) {
+                rootDir.mkdirs()
+            }
+            val targetFile = File(rootDir, cleanRelPath)
+            targetFile.parentFile?.mkdirs()
+
+            fun copyStreamToTargetFile(file: File) {
+                file.outputStream().use { out ->
+                    while (true) {
+                        val read = inputStream.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                    }
+                    out.flush()
+                }
+            }
+
+            try {
+                copyStreamToTargetFile(targetFile)
+            } catch (_: Exception) {
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                copyStreamToTargetFile(targetFile)
+            }
+            try {
+                targetFile.setLastModified(targetLastModifiedEpochMs)
+            } catch (_: Exception) {
+            }
+            cleanupLocalNumberedDuplicatesForBaseFile(targetFile)
+            val scanned = scanLocalFile(targetFile, rootDir)
+            return@withContext if (targetLastModifiedEpochMs > 0L) {
+                scanned.copy(lastModifiedEpochMs = targetLastModifiedEpochMs)
+            } else {
+                scanned
+            }
+        } catch (directError: Exception) {
+            Log.w("FileEngine", "Direct stream write to $canonicalBase/$cleanRelPath failed (${directError.message}), trying SAF/fallback")
+        }
+
+        // If direct write failed (e.g., restricted Android/data on Android 11+), write via SAF DocumentTree
+        val safTreeUri = if (pairLocalUriOrPath.startsWith("content://")) {
+            Uri.parse(pairLocalUriOrPath)
+        } else {
+            getRememberedSafTreeUriForPath(canonicalBase)
+        }
+        if (safTreeUri != null) {
+            try {
+                val resolver = appContext.contentResolver
+                var currentDocId = DocumentsContract.getTreeDocumentId(safTreeUri)
+                val segments = cleanRelPath.split("/").filter { it.isNotBlank() }
+                if (segments.isNotEmpty()) {
+                    for (folderName in segments.dropLast(1)) {
+                        val existingChildId = findSafChildDocId(safTreeUri, currentDocId, folderName)
+                        currentDocId = if (existingChildId != null) {
+                            existingChildId
+                        } else {
+                            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(safTreeUri, currentDocId)
+                            val createdDirUri = DocumentsContract.createDocument(
+                                resolver,
+                                parentDocUri,
+                                DocumentsContract.Document.MIME_TYPE_DIR,
+                                folderName
+                            ) ?: break
+                            DocumentsContract.getDocumentId(createdDirUri)
+                        }
+                    }
+                    val leafName = segments.last()
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(safTreeUri, currentDocId)
+                    val existingFileId = findSafChildDocId(safTreeUri, currentDocId, leafName)
+                    if (existingFileId != null) {
+                        val existingUri = DocumentsContract.buildDocumentUriUsingTree(safTreeUri, existingFileId)
+                        try {
+                            DocumentsContract.deleteDocument(resolver, existingUri)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    val createdFileUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, leafName)
+                    if (createdFileUri != null) {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val previewOut = java.io.ByteArrayOutputStream(512)
+                        var totalBytes = 0L
+                        resolver.openOutputStream(createdFileUri, "wt")?.use { out ->
+                            while (true) {
+                                val read = inputStream.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                if (previewOut.size() < 512) {
+                                    val toCopy = minOf(read, 512 - previewOut.size())
+                                    previewOut.write(buffer, 0, toCopy)
+                                }
+                                totalBytes += read
+                            }
+                            out.flush()
+                        }
+                        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                        return@withContext ScannedFileItem(
+                            relativePath = cleanRelPath,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            sizeBytes = totalBytes,
+                            lastModifiedEpochMs = targetLastModifiedEpochMs,
+                            sha256Hash = sha,
+                            localUriOrPath = "$canonicalBase/$cleanRelPath",
+                            contentPreview = encodePayloadEnvelope(previewOut.toByteArray()),
+                            isDirectory = false,
+                            rawBytes = ByteArray(0)
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("FileEngine", "SAF stream write failed for $cleanRelPath: ${e.message}")
+            }
+        }
+        return@withContext null
     }
 
     /**

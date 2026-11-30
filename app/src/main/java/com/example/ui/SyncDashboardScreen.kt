@@ -727,26 +727,17 @@ private fun SyncPairCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Switch(
-                        checked = pair.autoSync,
-                        onCheckedChange = { onToggleAutoSync() },
-                        modifier = Modifier.testTag("autosync_switch_${pair.id}")
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = pair.lastSyncStatus,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                    Column {
-                        Text(
-                            text = if (pair.autoSync) "Auto-Sync On" else "Manual Sync",
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                        Text(
-                            text = "${pair.lastSyncStatus} • ${pair.lastSyncedDeviceName.ifBlank { "Ready" }}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = pair.lastSyncedDeviceName.ifBlank { "Ready" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
