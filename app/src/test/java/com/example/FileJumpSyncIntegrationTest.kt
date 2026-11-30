@@ -265,6 +265,63 @@ class FileJumpSyncIntegrationTest {
         assertEquals("Transferred bytes must remain 0 on complete failure", 0L, vm.transferProgress.value.transferredBytes)
     }
 
+    @Test
+    fun `handles BeDrive strict parentId HTTP 500 fallback, soft-deleted folders, and drive file-entries listing`() = runBlocking {
+        mockServer.bedriveStrictMode = true
+        // Seed a trashed SageSaveSync (id=50) and an active SageSaveSync (id=51) with pre-existing subfolder
+        mockServer.folders[50] = FakeFileJumpServer.FolderRec(50, "SageSaveSync", null, deletedAt = "2026-01-02T00:00:00Z")
+        mockServer.folders[51] = FakeFileJumpServer.FolderRec(51, "SageSaveSync", null, deletedAt = null)
+
+        val client = FileJumpClient(context, baseUrl = mockServer.baseUrl)
+        val engine = WifiDirectAndFileEngine(context)
+        val vm = SyncViewModel(db.localSyncDao(), engine, client)
+        client.saveApiTokenLocally("test_valid_token_123456")
+
+        val localPairDir = File(tempRoot, "WindWaker HD Plus").apply { mkdirs() }
+        val texturesDir = File(localPairDir, "Textures").apply { mkdirs() }
+        File(localPairDir, "save01.gci").writeBytes("ZELDA_WW_SAVE_DATA".toByteArray())
+        File(texturesDir, "link_hd.dds").writeBytes(ByteArray(32_768) { (it % 127).toByte() })
+
+        val pair = SyncPair(
+            id = engine.buildCanonicalPairId("WindWaker HD Plus"),
+            name = "WindWaker HD Plus",
+            localUri = localPairDir.absolutePath,
+            targetType = SyncTargetType.HYBRID.name,
+            conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+            syncDirection = SyncDirection.TWO_WAY.name,
+            autoSync = false,
+            includeSubfolders = true
+        )
+
+        // 1. First sync: must pick active SageSaveSync (#51, NOT trashed #50), recover from HTTP 500
+        //    on multi-key POST /folders via pure BeDrive parentId mode, and upload both files!
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        val uploaded = mockServer.getNonManifestFiles()
+        assertEquals(
+            "Both WindWaker HD Plus files must upload on BeDrive strict server (banner=${vm.bannerNotice.value})",
+            2,
+            uploaded.size
+        )
+        // Verify WindWaker HD Plus was created under active SageSaveSync (#51), NOT trashed #50!
+        val wwFolder = mockServer.folders.values.firstOrNull { it.name == "WindWaker HD Plus" && it.deletedAt == null }
+        assertNotNull("WindWaker HD Plus folder must exist on server", wwFolder)
+        assertEquals("WindWaker HD Plus must be under active SageSaveSync #51", 51, wwFolder!!.parentId)
+
+        // 2. Second sync: must discover existing folders & files via /drive/file-entries?folderId=...
+        //    even though GET /folders?parent_id= returns [], and skip all identical files with 0 uploads!
+        mockServer.nonManifestUploadCount.set(0)
+        vm.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vm)
+
+        assertEquals(
+            "Second sync on BeDrive strict server must recognize all existing files via /drive/file-entries",
+            0,
+            mockServer.nonManifestUploadCount.get()
+        )
+    }
+
     /**
      * Lightweight in-process FileJump REST API v1 test server supporting:
      * - GET /api/v1/folders (paginated, optional parent_id filter)
@@ -276,7 +333,7 @@ class FileJumpSyncIntegrationTest {
      * - GET /api/v1/files/{id}/download (binary download)
      */
     private class FakeFileJumpServer {
-        data class FolderRec(val id: Int, val name: String, val parentId: Int?)
+        data class FolderRec(val id: Int, val name: String, val parentId: Int?, val deletedAt: String? = null)
         data class FileRec(val id: Int, var name: String, val folderId: Int?, val bytes: ByteArray, val updatedAt: String)
 
         private val nextId = AtomicInteger(100)
@@ -288,6 +345,7 @@ class FileJumpSyncIntegrationTest {
         @Volatile var rejectPerPageParam: Boolean = false
         @Volatile var pageSize: Int = 100
         @Volatile var failAllFileUploadsWith500: Boolean = false
+        @Volatile var bedriveStrictMode: Boolean = false
 
         private var server: HttpServer? = null
         var baseUrl: String = ""
@@ -339,8 +397,63 @@ class FileJumpSyncIntegrationTest {
             }
 
             when {
+                method == "GET" && path == "/drive/file-entries" && bedriveStrictMode -> {
+                    val folderFilter = (query["folderId"] ?: query["parentIds"])?.toIntOrNull()
+                    val folderEntries = folders.values
+                        .filter { it.deletedAt == null }
+                        .filter {
+                            if (folderFilter == null || folderFilter == 0) it.parentId == null
+                            else it.parentId == folderFilter
+                        }
+                        .map { f ->
+                            JSONObject().apply {
+                                put("id", f.id)
+                                put("name", f.name)
+                                put("parent_id", f.parentId ?: JSONObject.NULL)
+                                put("type", "folder")
+                                put("deleted_at", JSONObject.NULL)
+                                put("updated_at", "2026-01-01T00:00:00Z")
+                            }
+                        }
+                    val fileEntries = files.values
+                        .filter {
+                            if (folderFilter == null || folderFilter == 0) it.folderId == null
+                            else it.folderId == folderFilter
+                        }
+                        .map { f ->
+                            JSONObject().apply {
+                                put("id", f.id)
+                                put("name", f.name)
+                                put("parent_id", f.folderId ?: JSONObject.NULL)
+                                put("type", "file")
+                                put("file_size", f.bytes.size)
+                                put("deleted_at", JSONObject.NULL)
+                                put("mime", "application/octet-stream")
+                                put("updated_at", f.updatedAt)
+                            }
+                        }
+                    val combined = folderEntries + fileEntries
+                    val arr = JSONArray().apply { combined.forEach { put(it) } }
+                    val resp = JSONObject().apply {
+                        put(
+                            "pagination",
+                            JSONObject().apply {
+                                put("data", arr)
+                                put("current_page", 1)
+                                put("last_page", 1)
+                            }
+                        )
+                    }
+                    sendJson(ex, 200, resp.toString())
+                }
+
                 method == "GET" && path == "/folders" -> {
                     val parentFilter = query["parent_id"]?.toIntOrNull()
+                    if (bedriveStrictMode && parentFilter != null) {
+                        // Simulate BeDrive ignoring /folders?parent_id=... and returning empty data
+                        sendJson(ex, 200, """{"data":[],"current_page":1,"last_page":1}""")
+                        return
+                    }
                     val all = folders.values
                         .filter { if (parentFilter != null) it.parentId == parentFilter else true }
                         .sortedBy { it.id }
@@ -355,6 +468,7 @@ class FileJumpSyncIntegrationTest {
                                 put("id", f.id)
                                 put("name", f.name)
                                 put("parent_id", f.parentId ?: JSONObject.NULL)
+                                put("deleted_at", f.deletedAt ?: JSONObject.NULL)
                                 put("type", "folder")
                                 put("updated_at", "2026-01-01T00:00:00Z")
                             }
@@ -372,21 +486,35 @@ class FileJumpSyncIntegrationTest {
                     val bodyStr = ex.requestBody.readBytes().toString(Charsets.UTF_8)
                     val obj = JSONObject(bodyStr)
                     val name = obj.optString("name", "").trim()
-                    val parentId = if (obj.has("parent_id") && !obj.isNull("parent_id")) {
-                        obj.optInt("parent_id")
-                    } else null
+                    if (bedriveStrictMode) {
+                        // Simulate BeDrive throwing HTTP 500 when parent_id or folder_id is sent instead of pure parentId
+                        if (obj.has("parent_id") || obj.has("folder_id")) {
+                            sendJson(ex, 500, """{"message":"Server Error"}""")
+                            return
+                        }
+                    }
+                    val parentId = when {
+                        obj.has("parentId") && !obj.isNull("parentId") -> obj.optInt("parentId")
+                        obj.has("parent_id") && !obj.isNull("parent_id") -> obj.optInt("parent_id")
+                        else -> null
+                    }
+                    if (parentId != null && folders[parentId]?.deletedAt != null) {
+                        sendJson(ex, 500, """{"message":"Server Error"}""")
+                        return
+                    }
                     val existing = folders.values.firstOrNull {
-                        it.parentId == parentId && it.name.equals(name, ignoreCase = true)
+                        it.deletedAt == null && it.parentId == parentId && it.name.equals(name, ignoreCase = true)
                     }
                     if (existing != null) {
-                        sendJson(ex, 422, """{"message":"Folder already exists"}""")
+                        val errCode = if (bedriveStrictMode) 500 else 422
+                        sendJson(ex, errCode, """{"message":"Server Error"}""")
                         return
                     }
                     val created = FolderRec(nextId.incrementAndGet(), name, parentId)
                     folders[created.id] = created
                     val resp = JSONObject().apply {
                         put(
-                            "data",
+                            "folder",
                             JSONObject().apply {
                                 put("id", created.id)
                                 put("name", created.name)
@@ -399,6 +527,10 @@ class FileJumpSyncIntegrationTest {
 
                 method == "GET" && path == "/files" -> {
                     val folderFilter = query["folder_id"]?.toIntOrNull()
+                    if (bedriveStrictMode && folderFilter != null) {
+                        sendJson(ex, 200, """{"data":[],"current_page":1,"last_page":1}""")
+                        return
+                    }
                     val all = files.values
                         .filter { if (folderFilter != null) it.folderId == folderFilter else true }
                         .sortedBy { it.id }
@@ -436,7 +568,11 @@ class FileJumpSyncIntegrationTest {
                         return
                     }
                     val parsed = parseMultipart(contentType, rawBody)
-                    val folderId = parsed.fields["folder_id"]?.toIntOrNull()
+                    if (bedriveStrictMode && !parsed.fields.containsKey("parentId")) {
+                        sendJson(ex, 500, """{"message":"Server Error"}""")
+                        return
+                    }
+                    val folderId = (parsed.fields["folder_id"] ?: parsed.fields["parentId"])?.toIntOrNull()
                     var fileName = parsed.fileName ?: "uploaded.bin"
                     val fileBytes = parsed.fileBytes ?: ByteArray(0)
 
