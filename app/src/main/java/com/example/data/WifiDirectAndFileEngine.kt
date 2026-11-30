@@ -784,7 +784,8 @@ class WifiDirectAndFileEngine(private val context: Context) {
         fileName: String,
         mimeType: String,
         inputStream: java.io.InputStream,
-        targetLastModifiedEpochMs: Long
+        targetLastModifiedEpochMs: Long,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): ScannedFileItem? = withContext(Dispatchers.IO) {
         val canonicalBase = resolveToCanonicalStoragePath(pairLocalUriOrPath)
         val rootDir = File(canonicalBase)
@@ -798,18 +799,36 @@ class WifiDirectAndFileEngine(private val context: Context) {
             val targetFile = File(rootDir, cleanRelPath)
             targetFile.parentFile?.mkdirs()
 
-            fun copyStreamToTargetFile(file: File) {
+            fun copyStreamToTargetFile(file: File): Pair<Long, Pair<String, ByteArray>> {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val previewOut = java.io.ByteArrayOutputStream(512)
+                var writtenBytes = 0L
+                var lastReportedBytes = 0L
+
                 file.outputStream().use { out ->
                     while (true) {
                         val read = inputStream.read(buffer)
                         if (read <= 0) break
                         out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        if (previewOut.size() < 512) {
+                            val toCopy = minOf(read, 512 - previewOut.size())
+                            previewOut.write(buffer, 0, toCopy)
+                        }
+                        writtenBytes += read
+                        if (onProgressBytes != null && (writtenBytes - lastReportedBytes >= 131_072L)) {
+                            lastReportedBytes = writtenBytes
+                            onProgressBytes(writtenBytes)
+                        }
                     }
                     out.flush()
                 }
+                onProgressBytes?.invoke(writtenBytes)
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                return writtenBytes to (sha to previewOut.toByteArray())
             }
 
-            try {
+            val (writtenBytes, shaAndPreview) = try {
                 copyStreamToTargetFile(targetFile)
             } catch (_: Exception) {
                 if (targetFile.exists()) {
@@ -822,12 +841,27 @@ class WifiDirectAndFileEngine(private val context: Context) {
             } catch (_: Exception) {
             }
             cleanupLocalNumberedDuplicatesForBaseFile(targetFile)
-            val scanned = scanLocalFile(targetFile, rootDir)
-            return@withContext if (targetLastModifiedEpochMs > 0L) {
-                scanned.copy(lastModifiedEpochMs = targetLastModifiedEpochMs)
-            } else {
-                scanned
-            }
+
+            val actualLastMod = if (targetLastModifiedEpochMs > 0L) targetLastModifiedEpochMs else targetFile.lastModified()
+            val encodedPreview = encodePayloadEnvelope(shaAndPreview.second)
+            fileHashCache[targetFile.absolutePath] = CachedHashEntry(
+                sizeBytes = writtenBytes,
+                lastModifiedEpochMs = actualLastMod,
+                sha256Hash = shaAndPreview.first,
+                contentPreview = encodedPreview
+            )
+            return@withContext ScannedFileItem(
+                relativePath = cleanRelPath,
+                fileName = targetFile.name,
+                mimeType = mimeType.ifBlank { guessMimeType(targetFile.name) },
+                sizeBytes = writtenBytes,
+                lastModifiedEpochMs = actualLastMod,
+                sha256Hash = shaAndPreview.first,
+                localUriOrPath = targetFile.absolutePath,
+                contentPreview = encodedPreview,
+                isDirectory = false,
+                rawBytes = ByteArray(0)
+            )
         } catch (directError: Exception) {
             Log.w("FileEngine", "Direct stream write to $canonicalBase/$cleanRelPath failed (${directError.message}), trying SAF/fallback")
         }
@@ -874,6 +908,7 @@ class WifiDirectAndFileEngine(private val context: Context) {
                         val digest = MessageDigest.getInstance("SHA-256")
                         val previewOut = java.io.ByteArrayOutputStream(512)
                         var totalBytes = 0L
+                        var lastReportedBytes = 0L
                         resolver.openOutputStream(createdFileUri, "wt")?.use { out ->
                             while (true) {
                                 val read = inputStream.read(buffer)
@@ -885,9 +920,14 @@ class WifiDirectAndFileEngine(private val context: Context) {
                                     previewOut.write(buffer, 0, toCopy)
                                 }
                                 totalBytes += read
+                                if (onProgressBytes != null && (totalBytes - lastReportedBytes >= 131_072L)) {
+                                    lastReportedBytes = totalBytes
+                                    onProgressBytes(totalBytes)
+                                }
                             }
                             out.flush()
                         }
+                        onProgressBytes?.invoke(totalBytes)
                         val sha = digest.digest().joinToString("") { "%02x".format(it) }
                         return@withContext ScannedFileItem(
                             relativePath = cleanRelPath,

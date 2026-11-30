@@ -493,6 +493,7 @@ fun SageSaveSyncShell() {
                                     showSettingsDialog = true
                                 },
                                 onSyncAllNow = { viewModel.syncAllPairsNow() },
+                                onCancelSync = { viewModel.cancelActiveSync() },
                                 onSyncSinglePair = { pair -> viewModel.syncSinglePairNow(pair) },
                                 onCreateSyncPair = { name, uri, targetType, policy, direction, auto, sub ->
                                     viewModel.createNewSyncPair(

@@ -107,6 +107,7 @@ fun SyncPairsDashboardTab(
     onRequestAllFilesAccess: () -> Unit,
     onOpenSettings: () -> Unit,
     onSyncAllNow: () -> Unit,
+    onCancelSync: () -> Unit = {},
     onSyncSinglePair: (SyncPair) -> Unit,
     onCreateSyncPair: (
         name: String,
@@ -296,8 +297,9 @@ fun SyncPairsDashboardTab(
                         }
                     }
 
-                    // Active Sync Progress Bar
+                    // Active Sync Progress Bar with Live MB Counter & Cancel Sync Button
                     AnimatedVisibility(visible = transferProgress.isSyncing) {
+                        val percent = (transferProgress.progressFraction * 100f).toInt().coerceIn(0, 100)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -306,32 +308,69 @@ fun SyncPairsDashboardTab(
                                     RoundedCornerShape(8.dp)
                                 )
                                 .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = transferProgress.currentPairName.ifBlank { "Syncing /SageSaveSync" },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = transferProgress.currentFileName.ifBlank { transferProgress.statusMessage },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = onCancelSync,
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("cancel_active_sync_button")
+                                ) {
+                                    Text(
+                                        text = "Cancel Sync",
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = transferProgress.statusMessage,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "${transferProgress.processedFiles}/${transferProgress.totalFiles}",
+                                    text = if (transferProgress.totalBytes > 0L) {
+                                        "${SyncViewModel.formatBytes(transferProgress.transferredBytes)} / ${SyncViewModel.formatBytes(transferProgress.totalBytes)} ($percent%)"
+                                    } else {
+                                        "$percent% complete"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
+                                Text(
+                                    text = "${transferProgress.processedFiles} / ${transferProgress.totalFiles} items",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
+
                             LinearProgressIndicator(
-                                progress = {
-                                    if (transferProgress.totalFiles > 0) {
-                                        transferProgress.processedFiles.toFloat() / transferProgress.totalFiles.toFloat()
-                                    } else 0.5f
-                                },
+                                progress = { transferProgress.progressFraction },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(5.dp)
+                                    .height(6.dp)
                                     .clip(RoundedCornerShape(4.dp))
                             )
                         }

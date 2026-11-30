@@ -82,9 +82,35 @@ class FileJumpClient(context: Context) {
     private val _manifestState = MutableStateFlow(loadCachedManifest())
     val manifestState: StateFlow<FileJumpManifestState> = _manifestState.asStateFlow()
 
+    @Volatile
+    private var activeHttpCall: okhttp3.Call? = null
+
     fun clearFolderCaches() {
         folderIdCache.clear()
         folderChildrenCache.clear()
+    }
+
+    /**
+     * Immediately cancels any in-flight OkHttp call (e.g. a large upload or download stream)
+     * when the user taps Cancel Sync.
+     */
+    fun cancelActiveTransferCall() {
+        try {
+            activeHttpCall?.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Updates and persists the local cached manifest immediately without performing a remote
+     * FileJump upload. Used for per-file local checkpoints during large multi-file syncs.
+     */
+    fun updateLocalCachedManifestOnly(
+        transform: (FileJumpManifestState) -> FileJumpManifestState
+    ): FileJumpManifestState {
+        val nextState = normalizeManifestState(transform(_manifestState.value))
+        saveCachedManifest(nextState)
+        return nextState
     }
 
     /**
@@ -97,10 +123,12 @@ class FileJumpClient(context: Context) {
     ): okhttp3.Response {
         var lastException: IOException? = null
         for (attempt in 0..maxRetries) {
+            val call = httpClient.newCall(requestBuilder())
+            activeHttpCall = call
             try {
-                val response = httpClient.newCall(requestBuilder()).execute()
+                val response = call.execute()
                 if (response.code == 429 || response.code == 502 || response.code == 503 || response.code == 504) {
-                    if (attempt < maxRetries) {
+                    if (attempt < maxRetries && !call.isCanceled()) {
                         val retryAfterHeader = response.header("Retry-After")?.trim()?.toLongOrNull()
                         val waitMs = if (retryAfterHeader != null && retryAfterHeader > 0L) {
                             (retryAfterHeader * 1000L).coerceAtMost(30_000L)
@@ -118,11 +146,18 @@ class FileJumpClient(context: Context) {
                 return response
             } catch (e: IOException) {
                 lastException = e
+                if (call.isCanceled()) {
+                    throw e
+                }
                 if (attempt < maxRetries) {
                     try {
                         Thread.sleep(1500L * (attempt + 1))
                     } catch (_: InterruptedException) {
                     }
+                }
+            } finally {
+                if (activeHttpCall === call) {
+                    activeHttpCall = null
                 }
             }
         }
@@ -528,7 +563,7 @@ class FileJumpClient(context: Context) {
                 candidate.equals("Android/media", ignoreCase = true)
         }.sortedByDescending { it.length }
 
-        val knownFilesMap = knownManifest.files.associateBy { "${it.pairId}:${it.relativePath}" }
+        val knownFilesMap = knownManifest.files.associateBy { "${it.pairId}:${it.relativePath}".lowercase() }
         val builtFiles = mutableListOf<CloudSyncFile>()
 
         // Map discovered subfolders inside each pair root
@@ -541,7 +576,7 @@ class FileJumpClient(context: Context) {
             val innerRelPath = folderRelPath.substring(matchingRoot.length + 1).trim('/')
             if (innerRelPath.isBlank()) continue
 
-            val existing = knownFilesMap["$pairId:$innerRelPath"]
+            val existing = knownFilesMap["$pairId:$innerRelPath".lowercase()]
             builtFiles.add(
                 CloudSyncFile(
                     id = "${pairId}_$innerRelPath",
@@ -573,10 +608,9 @@ class FileJumpClient(context: Context) {
             val innerRelPath = fileRelPath.substring(matchingRoot.length + 1).trim('/')
             if (innerRelPath.isBlank()) continue
 
-            val existing = knownFilesMap["$pairId:$innerRelPath"]
+            val existing = knownFilesMap["$pairId:$innerRelPath".lowercase()]
             val sameRemoteEntry = existing != null &&
-                (existing.fileJumpId == entry.id ||
-                    (existing.fileJumpId.isBlank() && existing.sizeBytes == entry.sizeBytes)) &&
+                (existing.fileJumpId == entry.id || existing.sizeBytes == entry.sizeBytes) &&
                 !existing.sha256Hash.startsWith("FJ_")
 
             val sha = if (sameRemoteEntry && existing != null) {
@@ -1141,15 +1175,18 @@ class FileJumpClient(context: Context) {
 
     /**
      * Creates a streaming OkHttp `RequestBody` that reads directly from disk/SAF `InputStream`
-     * in 64 KB chunks so files of any size (100 MB, 1.5 GB+) upload with zero heap exhaustion.
+     * in 64 KB chunks so files of any size (100 MB, 1.5 GB+) upload with zero heap exhaustion,
+     * while reporting live bytes transferred to the progress UI.
      */
     private fun createStreamingRequestBody(
         mediaType: MediaType,
         localUriOrPath: String,
         fileSizeBytes: Long,
-        fallbackBytes: ByteArray
+        fallbackBytes: ByteArray,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): RequestBody {
         if (localUriOrPath.isBlank()) {
+            onProgressBytes?.invoke(fallbackBytes.size.toLong())
             return fallbackBytes.toRequestBody(mediaType)
         }
         return object : RequestBody() {
@@ -1164,13 +1201,22 @@ class FileJumpClient(context: Context) {
                 if (inputStream != null) {
                     inputStream.use { input ->
                         val buffer = ByteArray(64 * 1024)
+                        var writtenSoFar = 0L
+                        var lastReported = 0L
                         var read: Int
                         while (input.read(buffer).also { read = it } != -1) {
                             sink.write(buffer, 0, read)
+                            writtenSoFar += read
+                            if (onProgressBytes != null && (writtenSoFar - lastReported >= 131_072L)) {
+                                lastReported = writtenSoFar
+                                onProgressBytes(writtenSoFar)
+                            }
                         }
+                        onProgressBytes?.invoke(writtenSoFar)
                     }
                 } else if (fallbackBytes.isNotEmpty()) {
                     sink.write(fallbackBytes)
+                    onProgressBytes?.invoke(fallbackBytes.size.toLong())
                 }
             }
         }
@@ -1191,7 +1237,8 @@ class FileJumpClient(context: Context) {
         rawBytes: ByteArray = ByteArray(0),
         previousFileJumpId: String? = null,
         localUriOrPath: String = "",
-        fileSizeBytes: Long = -1L
+        fileSizeBytes: Long = -1L,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         val token = getApiToken()
         if (token.isBlank()) {
@@ -1220,11 +1267,13 @@ class FileJumpClient(context: Context) {
             var uploadedName = ""
 
             val uploadedId = executeWithRetry {
+                onProgressBytes?.invoke(0L)
                 val fileRequestBody = createStreamingRequestBody(
                     mediaType = mediaType,
                     localUriOrPath = localUriOrPath,
                     fileSizeBytes = fileSizeBytes,
-                    fallbackBytes = rawBytes
+                    fallbackBytes = rawBytes,
+                    onProgressBytes = onProgressBytes
                 )
                 val multipartBuilder = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
@@ -1306,7 +1355,8 @@ class FileJumpClient(context: Context) {
         relativePath: String,
         fileName: String,
         mimeType: String,
-        targetLastModifiedEpochMs: Long
+        targetLastModifiedEpochMs: Long,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): Result<ScannedFileItem> = withContext(Dispatchers.IO) {
         val token = getApiToken()
         if (token.isBlank()) {
@@ -1361,7 +1411,8 @@ class FileJumpClient(context: Context) {
                                         relativePath = relativePath,
                                         fileName = fileName,
                                         mimeType = mimeType,
-                                        targetLastModifiedEpochMs = targetLastModifiedEpochMs
+                                        targetLastModifiedEpochMs = targetLastModifiedEpochMs,
+                                        onProgressBytes = onProgressBytes
                                     )
                                 }
                             }
@@ -1374,7 +1425,8 @@ class FileJumpClient(context: Context) {
                                 fileName = fileName,
                                 mimeType = mimeType,
                                 inputStream = bodyStream,
-                                targetLastModifiedEpochMs = targetLastModifiedEpochMs
+                                targetLastModifiedEpochMs = targetLastModifiedEpochMs,
+                                onProgressBytes = onProgressBytes
                             )
                             if (written != null) {
                                 return@withContext Result.success(written)
@@ -1410,7 +1462,8 @@ class FileJumpClient(context: Context) {
                     relativePath = relativePath,
                     fileName = fileName,
                     mimeType = mimeType,
-                    targetLastModifiedEpochMs = targetLastModifiedEpochMs
+                    targetLastModifiedEpochMs = targetLastModifiedEpochMs,
+                    onProgressBytes = onProgressBytes
                 )
             }
         } catch (e: Exception) {
@@ -1426,7 +1479,8 @@ class FileJumpClient(context: Context) {
         relativePath: String,
         fileName: String,
         mimeType: String,
-        targetLastModifiedEpochMs: Long
+        targetLastModifiedEpochMs: Long,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): Result<ScannedFileItem> {
         executeWithRetry {
             val reqBuilder = Request.Builder().url(url).get()
@@ -1446,7 +1500,8 @@ class FileJumpClient(context: Context) {
                 fileName = fileName,
                 mimeType = mimeType,
                 inputStream = bodyStream,
-                targetLastModifiedEpochMs = targetLastModifiedEpochMs
+                targetLastModifiedEpochMs = targetLastModifiedEpochMs,
+                onProgressBytes = onProgressBytes
             ) ?: return Result.failure(IllegalStateException("Failed writing stream to $pairLocalUriOrPath/$relativePath"))
             return Result.success(written)
         }
