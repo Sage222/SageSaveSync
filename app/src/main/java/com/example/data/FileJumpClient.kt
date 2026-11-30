@@ -94,14 +94,23 @@ class FileJumpClient(
 
     // Adaptive protocol discovery flags so once a BeDrive/FileJump variant succeeds,
     // all subsequent folders and files succeed on attempt #1 with zero wasted retries.
+    // -1 = auto-discover direct nesting mode; >=0 = locked working direct mode
     @Volatile
-    private var preferredCreateFolderMode: Int = 0
+    private var preferredCreateFolderMode: Int = -1
+
+    // Set to true if POST /folders on this server always creates at root and requires a follow-up move
+    @Volatile
+    private var createFolderNeedsMove: Boolean = false
+
+    // -1 = auto-discover move endpoint; >=0 = locked working move mode
+    @Volatile
+    private var preferredMoveFolderMode: Int = -1
 
     @Volatile
     private var preferredUploadMode: Int = 0
 
     // -1 = auto-discover, 0 = /drive/file-entries?folderId=, 1 = /drive/file-entries?parentIds=,
-    // 2 = /file-entries?parentIds=, 3 = split /folders + /files
+    // 2 = /file-entries?parentIds=, 3 = split /folders?parent_id + /files, 4 = split /folders?folder_id + /files
     @Volatile
     private var preferredListStyle: Int = -1
 
@@ -263,7 +272,9 @@ class FileJumpClient(
         if (cleanToken != oldToken) {
             clearFolderCaches()
             serverRejectsPerPageParam = false
-            preferredCreateFolderMode = 0
+            preferredCreateFolderMode = -1
+            createFolderNeedsMove = false
+            preferredMoveFolderMode = -1
             preferredUploadMode = 0
             preferredListStyle = -1
             driveFileEntriesUnsupported = false
@@ -1040,6 +1051,38 @@ class FileJumpClient(
             return false
         }
 
+        fun trySplitFolderIdEndpoints(): Boolean {
+            val foldersRes = fetchPaginatedEntries(
+                token = token,
+                baseQueryUrl = "$baseUrl/folders?folder_id=$parentId",
+                expectedParentId = parentId,
+                defaultIsFolder = true,
+                supportsPagination = true
+            )
+            mergeEntries(foldersRes.entries)
+
+            val filesRes = fetchPaginatedEntries(
+                token = token,
+                baseQueryUrl = "$baseUrl/files?folder_id=$parentId",
+                expectedParentId = parentId,
+                defaultIsFolder = false,
+                supportsPagination = true
+            )
+            mergeEntries(filesRes.entries)
+
+            if (foldersRes.succeeded || filesRes.succeeded) {
+                anySucceeded = true
+                if (entriesById.isNotEmpty()) {
+                    preferredListStyle = 4
+                    return true
+                }
+            } else if (lastErrorCode == 0) {
+                lastErrorCode = filesRes.httpCode.takeIf { it > 0 } ?: foldersRes.httpCode
+                lastErrorMsg = filesRes.errorSummary.ifBlank { foldersRes.errorSummary }
+            }
+            return false
+        }
+
         // 1. If we already learned which listing endpoint works on this FileJump server, use it first!
         val lockedStyle = preferredListStyle
         if (lockedStyle == 0) {
@@ -1050,15 +1093,20 @@ class FileJumpClient(
             tryUnifiedBeDriveEndpoint(2, "$baseUrl/file-entries?parentIds=$parentId")
         } else if (lockedStyle == 3 && useCache) {
             trySplitV1Endpoints()
+        } else if (lockedStyle == 4 && useCache) {
+            trySplitFolderIdEndpoints()
         }
 
         // 2. If not locked yet OR we are forcing a fresh lookup (`useCache == false`) and found nothing,
-        //    probe split v1 + BeDrive unified endpoints (404 endpoints are cached and skipped thereafter).
+        //    probe split v1 + folder_id + BeDrive unified endpoints (404 endpoints are cached and skipped thereafter).
         if (lockedStyle == -1 || (!useCache && entriesById.isEmpty()) || !anySucceeded) {
             if (lockedStyle != 3 || !useCache) {
                 if (entriesById.isEmpty()) {
                     trySplitV1Endpoints()
                 }
+            }
+            if (entriesById.isEmpty() && (lockedStyle != 4 || !useCache)) {
+                trySplitFolderIdEndpoints()
             }
             if (entriesById.isEmpty()) {
                 tryUnifiedBeDriveEndpoint(0, "$baseUrl/drive/file-entries?folderId=$parentId&workspaceId=0")
@@ -1242,20 +1290,7 @@ class FileJumpClient(
                         .trim()
                     if (name.isBlank()) continue
 
-                    val hasParentField = item.has("parent_id") || item.has("parentId") ||
-                        item.has("folder_id") || item.has("folderId")
-                    val itemParent = listOf("parent_id", "parentId", "folder_id", "folderId")
-                        .firstNotNullOfOrNull { key ->
-                            if (!item.has(key)) {
-                                null
-                            } else {
-                                item.opt(key)
-                                    ?.takeIf { it != JSONObject.NULL }
-                                    ?.toString()
-                                    ?.trim()
-                                    ?.takeIf { it.isNotBlank() && it != "null" && it != "0" }
-                            }
-                        }
+                    val (hasParentField, itemParent) = extractParentIdFromObject(item, id)
 
                     if (expectedParentId.isNotBlank() && hasParentField && itemParent != expectedParentId) {
                         continue
@@ -2153,9 +2188,330 @@ class FileJumpClient(
         return primaryCode to primaryBody
     }
 
+    private data class CreatedFolderInfo(
+        val id: String,
+        val parentId: String?,
+        val hasExplicitParentField: Boolean,
+        val path: String
+    )
+
+    private fun extractParentIdFromObject(obj: JSONObject, selfId: String): Pair<Boolean, String?> {
+        val explicitParentKeys = listOf("parent_id", "parentId", "parent_folder_id")
+        val fallbackFolderKeys = listOf("folder_id", "folderId")
+        val hasAnyParentField = explicitParentKeys.any { obj.has(it) } ||
+            fallbackFolderKeys.any { key ->
+                obj.has(key) && obj.opt(key)?.toString()?.trim() != selfId
+            }
+
+        for (key in explicitParentKeys) {
+            if (!obj.has(key)) continue
+            val value = obj.opt(key)
+                ?.takeIf { it != JSONObject.NULL }
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && it != "null" && it != "0" && it != selfId }
+            if (value != null) return true to value
+        }
+        for (key in fallbackFolderKeys) {
+            if (!obj.has(key)) continue
+            val value = obj.opt(key)
+                ?.takeIf { it != JSONObject.NULL }
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && it != "null" && it != "0" && it != selfId }
+            if (value != null) return true to value
+        }
+        return hasAnyParentField to null
+    }
+
+    private fun extractCreatedFolderInfo(jsonStr: String): CreatedFolderInfo? {
+        return try {
+            val trimmed = jsonStr.trim()
+            if (!trimmed.startsWith("{")) return null
+            val obj = JSONObject(trimmed)
+            val dataObj = obj.optJSONObject("data")
+            val candidates = listOfNotNull(
+                dataObj?.optJSONObject("folder"),
+                dataObj?.optJSONObject("fileEntry"),
+                dataObj,
+                obj.optJSONObject("folder"),
+                obj.optJSONObject("fileEntry"),
+                obj.optJSONArray("data")?.optJSONObject(0),
+                obj
+            )
+            for (candidate in candidates) {
+                val id = extractIdFromJsonObject(candidate) ?: continue
+                val (hasParentField, parentId) = extractParentIdFromObject(candidate, id)
+                val path = candidate.optString("path", "").trim()
+                return CreatedFolderInfo(
+                    id = id,
+                    parentId = parentId,
+                    hasExplicitParentField = hasParentField,
+                    path = path
+                )
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun pathIndicatesParent(path: String, folderId: String, expectedParentId: String): Boolean {
+        if (path.isBlank()) return false
+        val segments = path.split("/").map { it.trim() }.filter { it.isNotBlank() }
+        val idx = segments.indexOfLast { it == folderId }
+        if (idx > 0 && segments[idx - 1] == expectedParentId) return true
+        return segments.size >= 2 && segments[segments.lastIndex - 1] == expectedParentId
+    }
+
     /**
-     * Performs a fresh multi-endpoint search for an existing folder named `folderName` under
+     * Queries `GET /folders/{folderId}` (or refreshes `expectedParentId` children) to verify
+     * that `folderId` actually resides inside `expectedParentId` on FileJump.
+     */
+    private fun verifyFolderParentOnServer(
+        token: String,
+        folderId: String,
+        expectedParentId: String
+    ): Boolean {
+        // 1. Direct single-folder details lookup: GET /folders/{id}
+        try {
+            executeWithRetry(maxRetries = 1) {
+                Request.Builder()
+                    .url("$baseUrl/folders/$folderId")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .get()
+                    .build()
+            }.use { resp ->
+                if (resp.isSuccessful) {
+                    val info = extractCreatedFolderInfo(resp.body?.string().orEmpty())
+                    if (info != null) {
+                        if (info.parentId == expectedParentId ||
+                            pathIndicatesParent(info.path, folderId, expectedParentId)
+                        ) {
+                            return true
+                        }
+                        if (info.hasExplicitParentField && info.parentId != expectedParentId) {
+                            return false
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. Fallback: list children of expectedParentId freshly and confirm folderId is inside it
+        return try {
+            folderChildrenCache.remove(expectedParentId)
+            val children = listChildrenOfFolder(token, expectedParentId, useCache = false)
+            children.any { it.isFolder && it.id == folderId && (it.parentId == null || it.parentId == expectedParentId) }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Checks whether a newly created folder is genuinely nested under `expectedParentId` (not root).
+     */
+    private fun isCreatedFolderVerifiedUnderParent(
+        token: String,
+        info: CreatedFolderInfo,
+        expectedParentId: String
+    ): Boolean {
+        if (info.parentId == expectedParentId || pathIndicatesParent(info.path, info.id, expectedParentId)) {
+            return true
+        }
+        if (info.hasExplicitParentField) {
+            // Server explicitly returned parent_id: null or a different parent ID!
+            return false
+        }
+        // Server omitted parent_id from POST response -> verify via GET /folders/{id} or parent listing
+        return verifyFolderParentOnServer(token, info.id, expectedParentId)
+    }
+
+    /**
+     * Moves a folder that FileJump created at root into `targetParentId` using BeDrive/FileJump
+     * move and update endpoints, verifying that the server actually updated its parent ID.
+     */
+    private fun moveFolderIntoParentAndVerify(
+        token: String,
+        folderId: String,
+        folderName: String,
+        targetParentId: String
+    ): Boolean {
+        val jsonMedia = "application/json; charset=UTF-8".toMediaType()
+        val numFolderId: Any = folderId.toLongOrNull() ?: folderId
+        val numTargetParent: Any = targetParentId.toLongOrNull() ?: targetParentId
+
+        val allMoveModes = listOf(0, 1, 2, 3, 4, 5, 6)
+        val orderedMoveModes = buildList {
+            if (preferredMoveFolderMode in allMoveModes) add(preferredMoveFolderMode)
+            allMoveModes.forEach { if (it !in this) add(it) }
+        }
+
+        for (moveMode in orderedMoveModes) {
+            val responsePair: Pair<Int, String> = try {
+                executeWithRetry(maxRetries = 1) {
+                    val reqBuilder = Request.Builder()
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("Accept", "application/json")
+
+                    when (moveMode) {
+                        0 -> {
+                            // BeDrive standard: POST /file-entries/move {"entryIds":[id],"destinationId":parentId}
+                            val body = JSONObject().apply {
+                                put("entryIds", JSONArray().put(numFolderId))
+                                put("destinationId", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/file-entries/move")
+                                .post(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        1 -> {
+                            // Snake-case variant: POST /file-entries/move
+                            val body = JSONObject().apply {
+                                put("ids", JSONArray().put(numFolderId))
+                                put("entry_ids", JSONArray().put(numFolderId))
+                                put("destination_id", numTargetParent)
+                                put("parent_id", numTargetParent)
+                                put("folder_id", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/file-entries/move")
+                                .post(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        2 -> {
+                            // Documented FileJump PUT /folders/{id} with folder_id
+                            val body = JSONObject().apply {
+                                put("name", folderName)
+                                put("folder_id", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/folders/$folderId")
+                                .put(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        3 -> {
+                            // Documented FileJump PUT /folders/{id} with parent_id
+                            val body = JSONObject().apply {
+                                put("name", folderName)
+                                put("parent_id", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/folders/$folderId")
+                                .put(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        4 -> {
+                            // BeDrive PUT /folders/{id} with parentId
+                            val body = JSONObject().apply {
+                                put("name", folderName)
+                                put("parentId", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/folders/$folderId")
+                                .put(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        5 -> {
+                            // BeDrive PUT /file-entries/{id}
+                            val body = JSONObject().apply {
+                                put("name", folderName)
+                                put("parentId", numTargetParent)
+                                put("parent_id", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/file-entries/$folderId")
+                                .put(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                        else -> {
+                            // REST move action: POST /folders/{id}/move
+                            val body = JSONObject().apply {
+                                put("destinationId", numTargetParent)
+                                put("destination_id", numTargetParent)
+                                put("folder_id", numTargetParent)
+                                put("parent_id", numTargetParent)
+                            }.toString()
+                            reqBuilder.url("$baseUrl/folders/$folderId/move")
+                                .post(body.toRequestBody(jsonMedia))
+                                .build()
+                        }
+                    }
+                }.use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            } catch (_: Exception) {
+                0 to ""
+            }
+
+            val (code, bodyStr) = responsePair
+            if (code in 200..299) {
+                val movedInfo = extractCreatedFolderInfo(bodyStr)
+                val verifiedFromBody = movedInfo != null && (
+                    movedInfo.parentId == targetParentId ||
+                        pathIndicatesParent(movedInfo.path, folderId, targetParentId)
+                    )
+                val verified = if (verifiedFromBody) {
+                    true
+                } else if (movedInfo != null && movedInfo.hasExplicitParentField && movedInfo.parentId != targetParentId) {
+                    false
+                } else {
+                    verifyFolderParentOnServer(token, folderId, targetParentId)
+                }
+
+                if (verified) {
+                    preferredMoveFolderMode = moveMode
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Deletes a misplaced root folder created during nesting strategy probing so the user's
+     * FileJump root is never polluted with orphan folders.
+     */
+    private fun deleteMisplacedFolderOnFileJump(token: String, folderId: String): Boolean {
+        if (folderId.isBlank() || folderId == "null") return false
+        try {
+            executeWithRetry(maxRetries = 1) {
+                Request.Builder()
+                    .url("$baseUrl/folders/$folderId")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .delete()
+                    .build()
+            }.use { resp ->
+                if (resp.isSuccessful || resp.code == 404) return true
+            }
+        } catch (_: Exception) {
+        }
+
+        val jsonMedia = "application/json; charset=UTF-8".toMediaType()
+        val numId: Any = folderId.toLongOrNull() ?: folderId
+        val batchBody = JSONObject().apply {
+            put("entryIds", JSONArray().put(numId))
+            put("ids", JSONArray().put(numId))
+            put("deleteForever", true)
+        }.toString()
+        return try {
+            executeWithRetry(maxRetries = 1) {
+                Request.Builder()
+                    .url("$baseUrl/file-entries/delete")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .post(batchBody.toRequestBody(jsonMedia))
+                    .build()
+            }.use { resp ->
+                resp.isSuccessful
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Performs a fresh multi-endpoint search for an existing folder named `folderName` strictly under
      * `parentId` (or at root when `parentId == null`) across both FileJump v1 and BeDrive endpoints.
+     * Never matches root-level folders when a non-null `parentId` is requested.
      */
     private fun findExistingFolderFresh(
         token: String,
@@ -2171,14 +2527,14 @@ class FileJumpClient(
                 emptyList()
             }
             val directMatch = refreshed.firstOrNull {
-                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+                it.isFolder && it.name.equals(folderName, ignoreCase = true) && it.parentId == parentId
             }
             if (directMatch != null) {
                 folderIdCache[cacheKey] = directMatch.id
                 return directMatch.id
             }
 
-            // Fallback: scan unfiltered GET /folders for an entry whose parentId == parentId
+            // Fallback: scan unfiltered GET /folders strictly matching parentId == expected parentId
             val allFolders = try {
                 fetchPaginatedEntries(
                     token = token,
@@ -2244,8 +2600,6 @@ class FileJumpClient(
                 }
                 val driveMatch = driveRootRes.entries.firstOrNull {
                     it.isFolder && it.name.equals(folderName, ignoreCase = true) && it.parentId == null
-                } ?: driveRootRes.entries.firstOrNull {
-                    it.isFolder && it.name.equals(folderName, ignoreCase = true)
                 }
                 if (driveMatch != null) {
                     folderIdCache[cacheKey] = driveMatch.id
@@ -2270,21 +2624,11 @@ class FileJumpClient(
                 }
                 val feMatch = feRootRes.entries.firstOrNull {
                     it.isFolder && it.name.equals(folderName, ignoreCase = true) && it.parentId == null
-                } ?: feRootRes.entries.firstOrNull {
-                    it.isFolder && it.name.equals(folderName, ignoreCase = true)
                 }
                 if (feMatch != null) {
                     folderIdCache[cacheKey] = feMatch.id
                     return feMatch.id
                 }
-            }
-
-            val anyMatch = rootCandidates.firstOrNull {
-                it.isFolder && it.name.equals(folderName, ignoreCase = true)
-            }
-            if (anyMatch != null) {
-                folderIdCache[cacheKey] = anyMatch.id
-                return anyMatch.id
             }
             return null
         }
@@ -2327,7 +2671,10 @@ class FileJumpClient(
         if (parentAlreadyCached) {
             val cachedFolder = folderChildrenCache[parentId]?.let { list ->
                 synchronized(list) {
-                    list.firstOrNull { it.isFolder && it.name.equals(folderName, ignoreCase = true) }
+                    list.firstOrNull {
+                        it.isFolder && it.name.equals(folderName, ignoreCase = true) &&
+                            (it.parentId == null || it.parentId == parentId)
+                    }
                 }
             }
             if (cachedFolder != null) {
@@ -2335,10 +2682,10 @@ class FileJumpClient(
                 return cachedFolder.id
             }
         } else if (!parentId.isNullOrBlank()) {
-            // Query live children of parentId across v1 + BeDrive endpoints
+            // Query live children strictly inside parentId across v1 + folder_id + BeDrive endpoints
             val children = listChildrenOfFolder(token, parentId, useCache = true)
             val matched = children.firstOrNull {
-                it.isFolder && it.name.equals(folderName, ignoreCase = true)
+                it.isFolder && it.name.equals(folderName, ignoreCase = true) && it.parentId == parentId
             }
             if (matched != null) {
                 folderIdCache[cacheKey] = matched.id
@@ -2380,10 +2727,18 @@ class FileJumpClient(
             }
         }
 
-        // 2. Create folder using adaptive BeDrive + FileJump payload modes.
-        //    Mode 0 sends combined keys {"name", "parentId", "parent_id", "folder_id"} (proven on FileJump);
-        //    on HTTP 400/409/422/500, re-checks existing folders AND falls through to BeDrive-only (`parentId`),
-        //    snake_case-only (`parent_id`), multipart form-data, and BeDrive v3 (`parentId` + `workspaceId: 0`).
+        // 2. Create folder with STRICT parent verification.
+        //    Direct modes for nested folders (parentId != null):
+        //      0 = JSON {"name", "folder_id"}          (matches proven FileJump POST /files parameter!)
+        //      1 = JSON {"name", "parentId"}           (BeDrive standard camelCase)
+        //      2 = JSON {"name", "parent_folder_id"}   (Laravel alternate)
+        //      3 = JSON {"name", "parent_id"}          (FileJump snake_case)
+        //      4 = Multipart name + folder_id          (form-data variant)
+        //      5 = JSON {"name", "parentId", "workspaceId": 0}
+        //      6 = JSON {"name", "parentId", "parent_id", "folder_id"}
+        //    If a 2xx response drops the folder into root (parent_id == null != expectedParentId),
+        //    NEVER accept it at root! Try remaining direct modes (deleting any root probe orphan),
+        //    and if POST /folders only creates at root, relocate via move/PUT and verify parent!
         fun postCreateFolder(mode: Int): Pair<Int, String> {
             val numericParent = parentId?.toLongOrNull()
             return executeWithRetry {
@@ -2392,13 +2747,12 @@ class FileJumpClient(
                     .addHeader("Authorization", "Bearer $token")
                     .addHeader("Accept", "application/json")
 
-                if (mode == 3) {
+                if (mode == 4) {
                     val multipart = MultipartBody.Builder()
                         .setType(MultipartBody.FORM)
                         .addFormDataPart("name", folderName)
                     if (!parentId.isNullOrBlank()) {
-                        multipart.addFormDataPart("parentId", parentId)
-                        multipart.addFormDataPart("parent_id", parentId)
+                        multipart.addFormDataPart("folder_id", parentId)
                     }
                     reqBuilder.post(multipart.build()).build()
                 } else {
@@ -2407,20 +2761,18 @@ class FileJumpClient(
                         if (!parentId.isNullOrBlank()) {
                             val parentVal: Any = numericParent ?: parentId
                             when (mode) {
-                                0 -> {
+                                0 -> put("folder_id", parentVal)
+                                1 -> put("parentId", parentVal)
+                                2 -> put("parent_folder_id", parentVal)
+                                3 -> put("parent_id", parentVal)
+                                5 -> {
+                                    put("parentId", parentVal)
+                                    put("workspaceId", 0)
+                                }
+                                6 -> {
                                     put("parentId", parentVal)
                                     put("parent_id", parentVal)
                                     put("folder_id", parentVal)
-                                }
-                                1 -> {
-                                    put("parentId", parentVal)
-                                }
-                                2 -> {
-                                    put("parent_id", parentVal)
-                                }
-                                4 -> {
-                                    put("parentId", parentId)
-                                    put("workspaceId", 0)
                                 }
                             }
                         }
@@ -2434,7 +2786,27 @@ class FileJumpClient(
             }
         }
 
-        val candidateModes = if (!parentId.isNullOrBlank()) listOf(0, 1, 2, 3, 4) else listOf(0, 3)
+        // Fast path: if we already learned this server requires create-at-root + move, run it directly!
+        if (!parentId.isNullOrBlank() && createFolderNeedsMove && preferredCreateFolderMode >= 0 && preferredMoveFolderMode >= 0) {
+            val (code, bodyStr) = postCreateFolder(preferredCreateFolderMode)
+            if (code in 200..299) {
+                val info = extractCreatedFolderInfo(bodyStr)
+                if (info != null) {
+                    if (isCreatedFolderVerifiedUnderParent(token, info, parentId) ||
+                        moveFolderIntoParentAndVerify(token, info.id, folderName, parentId)
+                    ) {
+                        recordCreatedFolderInCaches(cacheKey, info.id, folderName, parentId)
+                        return info.id
+                    }
+                    deleteMisplacedFolderOnFileJump(token, info.id)
+                }
+            }
+            // If fast path failed (e.g. duplicate name already exists under parentId), check existing first
+            val existing = findExistingFolderFresh(token, folderName, parentId)
+            if (!existing.isNullOrBlank()) return existing
+        }
+
+        val candidateModes = if (!parentId.isNullOrBlank()) listOf(0, 1, 2, 3, 4, 5, 6) else listOf(0, 4)
         val orderedModes = buildList {
             if (preferredCreateFolderMode in candidateModes) add(preferredCreateFolderMode)
             candidateModes.forEach { if (it !in this) add(it) }
@@ -2443,21 +2815,70 @@ class FileJumpClient(
         var firstErrorCode = 0
         var firstErrorBody = ""
         var checkedExistingAfterFailure = false
+        var unverifiedRootFolderId: String? = null
+        var unverifiedRootCreateMode = -1
 
         for ((attemptIndex, mode) in orderedModes.withIndex()) {
             val (httpCode, bodyStr) = postCreateFolder(mode)
             if (httpCode in 200..299) {
-                preferredCreateFolderMode = mode
-                val createdId = extractFolderIdFromCreateJson(bodyStr)
-                if (!createdId.isNullOrBlank()) {
-                    recordCreatedFolderInCaches(cacheKey, createdId, folderName, parentId)
-                    return createdId
-                }
-                // 2xx without recognizable ID in body -> resolve via fresh listing
-                val resolvedAfter2xx = findExistingFolderFresh(token, folderName, parentId)
-                if (!resolvedAfter2xx.isNullOrBlank()) {
-                    recordCreatedFolderInCaches(cacheKey, resolvedAfter2xx, folderName, parentId)
-                    return resolvedAfter2xx
+                val info = extractCreatedFolderInfo(bodyStr)
+                if (parentId.isNullOrBlank()) {
+                    // Creating root folder (/SageSaveSync)
+                    val rootCreatedId = info?.id ?: findExistingFolderFresh(token, folderName, null)
+                    if (!rootCreatedId.isNullOrBlank()) {
+                        recordCreatedFolderInCaches(cacheKey, rootCreatedId, folderName, null)
+                        return rootCreatedId
+                    }
+                } else {
+                    // Creating a nested subfolder — MUST verify actual parent == parentId!
+                    if (info != null) {
+                        if (isCreatedFolderVerifiedUnderParent(token, info, parentId)) {
+                            preferredCreateFolderMode = mode
+                            createFolderNeedsMove = false
+                            recordCreatedFolderInCaches(cacheKey, info.id, folderName, parentId)
+                            return info.id
+                        }
+                        // Server returned HTTP 2xx but dropped the folder into Root (ignored parent parameter)!
+                        Log.w(
+                            TAG,
+                            "FileJump POST /folders mode=$mode created '$folderName' (#${info.id}) with parent=${info.parentId} instead of $parentId"
+                        )
+                        // If there are more direct-creation modes to test, delete this stray root probe
+                        // so we can discover whether another parameter (e.g. folder_id / parentId / parent_id)
+                        // supports direct 1-step nesting; if deletion fails or this is the last mode,
+                        // keep it to relocate via move/PUT!
+                        val hasMoreModes = attemptIndex < orderedModes.lastIndex
+                        if (hasMoreModes) {
+                            val deleted = deleteMisplacedFolderOnFileJump(token, info.id)
+                            if (!deleted) {
+                                // Couldn't delete root probe -> try moving it into parentId right now!
+                                if (moveFolderIntoParentAndVerify(token, info.id, folderName, parentId)) {
+                                    preferredCreateFolderMode = mode
+                                    createFolderNeedsMove = true
+                                    recordCreatedFolderInCaches(cacheKey, info.id, folderName, parentId)
+                                    return info.id
+                                }
+                                unverifiedRootFolderId = info.id
+                                unverifiedRootCreateMode = mode
+                            } else {
+                                unverifiedRootCreateMode = mode
+                            }
+                            continue
+                        } else {
+                            unverifiedRootFolderId = info.id
+                            unverifiedRootCreateMode = mode
+                            break
+                        }
+                    } else {
+                        // 2xx without recognizable ID -> check strictly inside parentId
+                        val resolvedInParent = findExistingFolderFresh(token, folderName, parentId)
+                        if (!resolvedInParent.isNullOrBlank()) {
+                            preferredCreateFolderMode = mode
+                            createFolderNeedsMove = false
+                            recordCreatedFolderInCaches(cacheKey, resolvedInParent, folderName, parentId)
+                            return resolvedInParent
+                        }
+                    }
                 }
             }
 
@@ -2470,8 +2891,6 @@ class FileJumpClient(
                 firstErrorBody = bodyStr
             }
 
-            // On first failure (including HTTP 500/422/409/400), check if the folder already exists
-            // on FileJump (or was just created before an after-save 500 in Laravel/BeDrive)!
             if (!checkedExistingAfterFailure) {
                 checkedExistingAfterFailure = true
                 val existingId = findExistingFolderFresh(token, folderName, parentId)
@@ -2480,17 +2899,48 @@ class FileJumpClient(
                 }
             }
 
-            // Continue trying alternate payload modes on HTTP 400, 409, 422, or 500
             if (httpCode != 400 && httpCode != 409 && httpCode != 422 && httpCode != 500) {
-                break
-            }
-            if (attemptIndex == orderedModes.lastIndex) {
                 break
             }
         }
 
-        // One final fresh lookup across all endpoints in case a later mode created the folder
-        // right before Laravel threw an after-save HTTP 500.
+        // 3. If no direct POST /folders mode placed the subfolder under parentId, relocate via move/PUT!
+        if (!parentId.isNullOrBlank()) {
+            var candidateIdToMove = unverifiedRootFolderId
+            var candidateCreateMode = unverifiedRootCreateMode
+            if (candidateIdToMove.isNullOrBlank() && candidateCreateMode >= 0) {
+                // Re-create using the mode that succeeded at root so we can move it cleanly into parentId
+                val (code, bodyStr) = postCreateFolder(candidateCreateMode)
+                if (code in 200..299) {
+                    val info = extractCreatedFolderInfo(bodyStr)
+                    if (info != null) {
+                        if (isCreatedFolderVerifiedUnderParent(token, info, parentId)) {
+                            preferredCreateFolderMode = candidateCreateMode
+                            createFolderNeedsMove = false
+                            recordCreatedFolderInCaches(cacheKey, info.id, folderName, parentId)
+                            return info.id
+                        }
+                        candidateIdToMove = info.id
+                    }
+                }
+            }
+
+            if (!candidateIdToMove.isNullOrBlank()) {
+                if (moveFolderIntoParentAndVerify(token, candidateIdToMove, folderName, parentId)) {
+                    preferredCreateFolderMode = if (candidateCreateMode >= 0) candidateCreateMode else 0
+                    createFolderNeedsMove = true
+                    recordCreatedFolderInCaches(cacheKey, candidateIdToMove, folderName, parentId)
+                    return candidateIdToMove
+                }
+                // Move also failed -> clean up stray root folder so FileJump root stays clean!
+                deleteMisplacedFolderOnFileJump(token, candidateIdToMove)
+                throw IllegalStateException(
+                    "FileJump created folder '$folderName' at root instead of parent #$parentId and rejected moving it into /SageSaveSync."
+                )
+            }
+        }
+
+        // Final strict fresh lookup inside parentId in case an after-save 500 still created it inside parentId
         val finalExistingId = findExistingFolderFresh(token, folderName, parentId)
         if (!finalExistingId.isNullOrBlank()) {
             return finalExistingId
@@ -2510,22 +2960,7 @@ class FileJumpClient(
     }
 
     private fun extractFolderIdFromCreateJson(jsonStr: String): String? {
-        return try {
-            val obj = JSONObject(jsonStr.trim())
-            val dataObj = obj.optJSONObject("data")
-            val candidates = listOfNotNull(
-                dataObj?.optJSONObject("folder"),
-                dataObj?.optJSONObject("fileEntry"),
-                dataObj,
-                obj.optJSONObject("folder"),
-                obj.optJSONObject("fileEntry"),
-                obj.optJSONArray("data")?.optJSONObject(0),
-                obj
-            )
-            candidates.firstNotNullOfOrNull { extractIdFromJsonObject(it) }
-        } catch (_: Exception) {
-            null
-        }
+        return extractCreatedFolderInfo(jsonStr)?.id
     }
 
     private fun extractFileIdFromUploadJson(jsonStr: String): String? {
