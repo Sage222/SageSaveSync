@@ -211,8 +211,14 @@ class FileJumpClient(context: Context) {
                     }
 
                 val jsonBytes = serializeManifestJson(nextState).toByteArray(Charsets.UTF_8)
-                val previousManifestId = prefs.getString(KEY_MANIFEST_FILE_ID, null)
-                    ?: findFileByNameInFolder(token, rootId, MANIFEST_FILE_NAME)
+                val existingManifestIds = findAllFileIdsForNameOrNumbered(token, rootId, MANIFEST_FILE_NAME)
+                    .toMutableSet()
+                prefs.getString(KEY_MANIFEST_FILE_ID, null)?.takeIf { it.isNotBlank() }?.let {
+                    existingManifestIds.add(it)
+                }
+                if (existingManifestIds.isNotEmpty()) {
+                    deleteFileEntriesOnFileJump(token, existingManifestIds)
+                }
 
                 val multipartBuilder = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
@@ -234,6 +240,7 @@ class FileJumpClient(context: Context) {
                     .post(multipartBuilder.build())
                     .build()
 
+                var uploadedManifestName = ""
                 val newManifestId = httpClient.newCall(uploadReq).execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
@@ -241,12 +248,15 @@ class FileJumpClient(context: Context) {
                             IllegalStateException("FileJump manifest push HTTP ${resp.code}")
                         )
                     }
+                    uploadedManifestName = extractFileNameFromUploadJson(bodyStr).orEmpty()
                     extractFileIdFromUploadJson(bodyStr)
                 }
 
                 if (!newManifestId.isNullOrBlank()) {
-                    if (!previousManifestId.isNullOrBlank() && previousManifestId != newManifestId) {
-                        deleteFileQuietly(token, previousManifestId)
+                    if (uploadedManifestName.isNotBlank() &&
+                        !uploadedManifestName.equals(MANIFEST_FILE_NAME, ignoreCase = true)
+                    ) {
+                        renameFileEntryOnFileJump(token, newManifestId, MANIFEST_FILE_NAME)
                     }
                     prefs.edit().putString(KEY_MANIFEST_FILE_ID, newManifestId).apply()
                 }
@@ -487,11 +497,26 @@ class FileJumpClient(context: Context) {
             if (innerRelPath.isBlank()) continue
 
             val existing = knownFilesMap["$pairId:$innerRelPath"]
-            val sha = existing?.sha256Hash?.takeIf { it.isNotBlank() }
-                ?: "FJ_${entry.id}_${entry.sizeBytes}_${entry.updatedEpochMs}"
-            val lastMod = existing?.lastModifiedEpochMs?.takeIf { it > 0L } ?: entry.updatedEpochMs
-            val preview = existing?.contentPreview?.takeIf { it.isNotBlank() }
-                ?: "${WifiDirectAndFileEngine.FILEJUMP_PAYLOAD_PREFIX}${entry.id}|"
+            val sameRemoteEntry = existing != null &&
+                (existing.fileJumpId == entry.id ||
+                    (existing.fileJumpId.isBlank() && existing.sizeBytes == entry.sizeBytes)) &&
+                !existing.sha256Hash.startsWith("FJ_")
+
+            val sha = if (sameRemoteEntry && existing != null) {
+                existing.sha256Hash
+            } else {
+                "FJ_${entry.id}_${entry.sizeBytes}_${entry.updatedEpochMs}"
+            }
+            val lastMod = if (sameRemoteEntry && existing != null && existing.lastModifiedEpochMs > 0L) {
+                existing.lastModifiedEpochMs
+            } else {
+                maxOf(entry.updatedEpochMs, existing?.lastModifiedEpochMs ?: 0L)
+            }
+            val preview = if (sameRemoteEntry && existing != null && existing.contentPreview.isNotBlank()) {
+                existing.contentPreview
+            } else {
+                "${WifiDirectAndFileEngine.FILEJUMP_PAYLOAD_PREFIX}${entry.id}|"
+            }
 
             builtFiles.add(
                 CloudSyncFile(
@@ -524,9 +549,9 @@ class FileJumpClient(context: Context) {
                 name = rootRelPath,
                 localUri = canonicalLocalPath,
                 targetType = existingPair?.targetType ?: SyncTargetType.HYBRID.name,
-                conflictPolicy = existingPair?.conflictPolicy ?: ConflictPolicy.KEEP_MOST_RECENT.name,
+                conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
                 syncDirection = existingPair?.syncDirection ?: SyncDirection.TWO_WAY.name,
-                autoSync = existingPair?.autoSync ?: true,
+                autoSync = existingPair?.autoSync ?: false,
                 includeSubfolders = existingPair?.includeSubfolders ?: true,
                 fileCount = maxOf(pairFiles.size.toLong(), existingPair?.fileCount ?: 0L),
                 totalBytes = maxOf(pairFiles.sumOf { it.sizeBytes }, existingPair?.totalBytes ?: 0L),
@@ -587,7 +612,83 @@ class FileJumpClient(context: Context) {
             }
         }
 
-        return entriesById.values.toList()
+        return deduplicateNumberedFilesInFolder(token, entriesById.values.toList())
+    }
+
+    /**
+     * If FileJump auto-renamed a replacement upload to `name (1).ext` because an older `name.ext`
+     * was present in the same folder, keeps only the newest version, deletes the older duplicate(s)
+     * on FileJump, renames the surviving newest entry on FileJump to `name.ext`, and returns a single
+     * entry named `name.ext`.
+     */
+    private fun deduplicateNumberedFilesInFolder(
+        token: String,
+        rawEntries: List<RemoteFileJumpEntry>
+    ): List<RemoteFileJumpEntry> {
+        val folders = rawEntries.filter { it.isFolder }
+        val files = rawEntries.filter { !it.isFolder }
+        if (files.size <= 1) return rawEntries
+
+        val exactNamesLower = files.map { it.name.lowercase() }.toSet()
+        val groupedByCanonicalName = mutableMapOf<String, MutableList<RemoteFileJumpEntry>>()
+        val canonicalDisplayName = mutableMapOf<String, String>()
+
+        for (file in files) {
+            val baseCandidate = stripNumberedSuffixIfDuplicate(file.name)
+            val useBase = if (baseCandidate != null && exactNamesLower.contains(baseCandidate.lowercase())) {
+                baseCandidate
+            } else if (baseCandidate != null && baseCandidate.equals(MANIFEST_FILE_NAME, ignoreCase = true)) {
+                MANIFEST_FILE_NAME
+            } else {
+                file.name
+            }
+            val key = useBase.lowercase()
+            if (!canonicalDisplayName.containsKey(key) || useBase == baseCandidate) {
+                canonicalDisplayName[key] = useBase
+            }
+            groupedByCanonicalName.getOrPut(key) { mutableListOf() }.add(file)
+        }
+
+        val cleanedFiles = mutableListOf<RemoteFileJumpEntry>()
+        for ((key, group) in groupedByCanonicalName) {
+            val targetName = canonicalDisplayName[key] ?: group.first().name
+            if (group.size == 1) {
+                val single = group.first()
+                if (!single.name.equals(targetName, ignoreCase = true)) {
+                    renameFileEntryOnFileJump(token, single.id, targetName)
+                    cleanedFiles.add(single.copy(name = targetName))
+                } else {
+                    cleanedFiles.add(single)
+                }
+            } else {
+                // Sort newest first by updatedEpochMs, then by numeric ID descending
+                val sorted = group.sortedWith(
+                    compareByDescending<RemoteFileJumpEntry> { it.updatedEpochMs }
+                        .thenByDescending { it.id.toLongOrNull() ?: 0L }
+                )
+                val newest = sorted.first()
+                val olderIds = sorted.drop(1).map { it.id }
+                deleteFileEntriesOnFileJump(token, olderIds)
+                if (!newest.name.equals(targetName, ignoreCase = true)) {
+                    renameFileEntryOnFileJump(token, newest.id, targetName)
+                }
+                cleanedFiles.add(newest.copy(name = targetName))
+            }
+        }
+
+        return folders + cleanedFiles
+    }
+
+    /**
+     * Checks if `fileName` matches FileJump's automatic duplicate naming pattern `base (1).ext`
+     * or `base (1)` and returns `base.ext` (or `null` if it does not match).
+     */
+    fun stripNumberedSuffixIfDuplicate(fileName: String): String? {
+        val regex = Regex("""^(.+?)\s*\(\d+\)(\.[^.]+)?$""")
+        val match = regex.matchEntire(fileName.trim()) ?: return null
+        val base = match.groupValues[1].trim()
+        val ext = match.groupValues[2]
+        return if (base.isNotBlank()) "$base$ext" else null
     }
 
     private fun parseEntriesFromJson(
@@ -676,11 +777,17 @@ class FileJumpClient(context: Context) {
     }
 
     private fun parseIsoTimestampOrNow(raw: String): Long {
-        if (raw.isBlank()) return System.currentTimeMillis()
-        val asLong = raw.toLongOrNull()
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return 0L
+        val asLong = trimmed.toLongOrNull()
         if (asLong != null) {
             return if (asLong < 10_000_000_000L) asLong * 1000L else asLong
         }
+        // Normalize 6-digit microsecond fractional seconds (e.g. "2026-11-30T00:05:12.000000Z" -> "2026-11-30T00:05:12.000Z")
+        val normalized = trimmed
+            .replace(Regex("""\.(\d{3})\d+"""), ".$1")
+            .replace("+00:00", "Z")
+
         val patterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
@@ -691,12 +798,12 @@ class FileJumpClient(context: Context) {
                 val sdf = SimpleDateFormat(pattern, Locale.US).apply {
                     timeZone = TimeZone.getTimeZone("UTC")
                 }
-                val parsed = sdf.parse(raw)
+                val parsed = sdf.parse(normalized)
                 if (parsed != null) return parsed.time
             } catch (_: Exception) {
             }
         }
-        return System.currentTimeMillis()
+        return 0L
     }
 
     private fun mergeManifests(
@@ -849,9 +956,14 @@ class FileJumpClient(context: Context) {
             }
             val targetFolderId = ensureFolderHierarchy(cleanPairRel, subfolderPath).getOrThrow()
 
-            // Check if a file with the same name already exists in targetFolderId so we can replace it cleanly
-            val existingSameNameId = previousFileJumpId?.takeIf { it.isNotBlank() }
-                ?: findFileByNameInFolder(token, targetFolderId, fileName)
+            // Delete ALL existing files with the same name (or previousFileJumpId / numbered duplicates)
+            // BEFORE uploading so FileJump never sees a name collision and never renames to "file (1).ext"!
+            val existingIdsToDelete = findAllFileIdsForNameOrNumbered(token, targetFolderId, fileName)
+                .toMutableSet()
+            previousFileJumpId?.takeIf { it.isNotBlank() }?.let { existingIdsToDelete.add(it) }
+            if (existingIdsToDelete.isNotEmpty()) {
+                deleteFileEntriesOnFileJump(token, existingIdsToDelete)
+            }
 
             val multipartBuilder = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
@@ -873,6 +985,7 @@ class FileJumpClient(context: Context) {
                 .post(multipartBuilder.build())
                 .build()
 
+            var uploadedName = ""
             val uploadedId = httpClient.newCall(uploadReq).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
@@ -880,14 +993,22 @@ class FileJumpClient(context: Context) {
                         IllegalStateException("FileJump upload HTTP ${resp.code}: ${bodyStr.take(140)}")
                     )
                 }
+                uploadedName = extractFileNameFromUploadJson(bodyStr).orEmpty()
                 extractFileIdFromUploadJson(bodyStr)
                     ?: return@withContext Result.failure(
                         IllegalStateException("Could not parse file ID from FileJump response: ${bodyStr.take(140)}")
                     )
             }
 
-            if (!existingSameNameId.isNullOrBlank() && existingSameNameId != uploadedId) {
-                deleteFileQuietly(token, existingSameNameId)
+            // If FileJump still auto-renamed the uploaded file (e.g. "test (1).txt"), remove any remaining
+            // collision in targetFolderId and rename the uploaded entry back to the exact fileName ("test.txt").
+            if (uploadedName.isNotBlank() && !uploadedName.equals(fileName, ignoreCase = true)) {
+                val postUploadCollisions = findAllFileIdsForNameOrNumbered(token, targetFolderId, fileName)
+                    .filter { it != uploadedId }
+                if (postUploadCollisions.isNotEmpty()) {
+                    deleteFileEntriesOnFileJump(token, postUploadCollisions)
+                }
+                renameFileEntryOnFileJump(token, uploadedId, fileName)
             }
 
             _status.value = _status.value.copy(
@@ -1007,17 +1128,167 @@ class FileJumpClient(context: Context) {
         }
     }
 
-    private fun deleteFileQuietly(token: String, fileId: String) {
-        try {
-            val req = Request.Builder()
-                .url("$BASE_URL/files/$fileId")
+    /**
+     * Permanently deletes file entry IDs on FileJump across all supported FileJump / BeDrive endpoints
+     * (`POST /file-entries/delete`, `DELETE /file-entries`, `DELETE /file-entries/{id}`, `DELETE /files/{id}`)
+     * so replacing a file with a newer version never causes FileJump to rename the new upload to `name (1).ext`.
+     */
+    private fun deleteFileEntriesOnFileJump(token: String, fileIds: Collection<String>) {
+        val cleanIds = fileIds.map { it.trim() }.filter { it.isNotBlank() && it != "null" }.distinct()
+        if (cleanIds.isEmpty()) return
+
+        val jsonMedia = "application/json; charset=UTF-8".toMediaType()
+        val idJsonArray = JSONArray().apply {
+            cleanIds.forEach { id ->
+                val num = id.toLongOrNull()
+                if (num != null) put(num) else put(id)
+            }
+        }
+        val batchBody = JSONObject().apply {
+            put("entryIds", idJsonArray)
+            put("ids", idJsonArray)
+            put("deleteForever", true)
+        }.toString()
+
+        // 1. Batch permanent delete endpoints used by FileJump / BeDrive
+        val batchRequests = listOf(
+            Request.Builder()
+                .url("$BASE_URL/file-entries/delete")
                 .addHeader("Authorization", "Bearer $token")
                 .addHeader("Accept", "application/json")
-                .delete()
+                .post(batchBody.toRequestBody(jsonMedia))
+                .build(),
+            Request.Builder()
+                .url("$BASE_URL/file-entries")
+                .addHeader("Authorization", "Bearer $token")
+                .addHeader("Accept", "application/json")
+                .delete(batchBody.toRequestBody(jsonMedia))
                 .build()
-            httpClient.newCall(req).execute().close()
-        } catch (_: Exception) {
+        )
+        for (req in batchRequests) {
+            try {
+                httpClient.newCall(req).execute().close()
+            } catch (_: Exception) {
+            }
         }
+
+        // 2. Single-entry delete endpoints per ID
+        for (fileId in cleanIds) {
+            val singleUrls = listOf(
+                "$BASE_URL/files/$fileId",
+                "$BASE_URL/file-entries/$fileId"
+            )
+            for (url in singleUrls) {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("Accept", "application/json")
+                        .delete()
+                        .build()
+                    httpClient.newCall(req).execute().close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Renames a file entry on FileJump back to `targetFileName` in case FileJump's upload endpoint
+     * auto-suffixed it with ` (1)`.
+     */
+    private fun renameFileEntryOnFileJump(token: String, fileId: String, targetFileName: String) {
+        if (fileId.isBlank() || targetFileName.isBlank()) return
+        val jsonMedia = "application/json; charset=UTF-8".toMediaType()
+        val bodyStr = JSONObject().apply {
+            put("name", targetFileName)
+            put("file_name", targetFileName)
+        }.toString()
+
+        val candidateUrls = listOf(
+            "$BASE_URL/file-entries/$fileId",
+            "$BASE_URL/files/$fileId"
+        )
+        for (url in candidateUrls) {
+            try {
+                val putReq = Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .put(bodyStr.toRequestBody(jsonMedia))
+                    .build()
+                httpClient.newCall(putReq).execute().use { resp ->
+                    if (resp.isSuccessful) return
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                val patchReq = Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .patch(bodyStr.toRequestBody(jsonMedia))
+                    .build()
+                httpClient.newCall(patchReq).execute().use { resp ->
+                    if (resp.isSuccessful) return
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Finds all file entry IDs in `folderId` whose name matches `fileName` OR any FileJump
+     * auto-numbered duplicate of `fileName` (such as `test (1).txt` when `fileName` is `test.txt`).
+     */
+    private fun findAllFileIdsForNameOrNumbered(
+        token: String,
+        folderId: String,
+        fileName: String
+    ): List<String> {
+        val matchedIds = mutableSetOf<String>()
+        val targetBase = stripNumberedSuffixIfDuplicate(fileName) ?: fileName
+
+        val candidateEndpoints = listOf(
+            "$BASE_URL/folders/$folderId" to false,
+            "$BASE_URL/files?folder_id=$folderId&per_page=200" to false,
+            "$BASE_URL/files?parent_id=$folderId&per_page=200" to false,
+            "$BASE_URL/file-entries?parentIds=$folderId&perPage=200" to false,
+            "$BASE_URL/file-entries?parent_id=$folderId&per_page=200" to false
+        )
+
+        for ((url, defaultIsFolder) in candidateEndpoints) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .get()
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string().orEmpty()
+                        val parsed = parseEntriesFromJson(
+                            jsonStr = body,
+                            expectedParentId = folderId,
+                            defaultIsFolder = defaultIsFolder
+                        )
+                        for (entry in parsed) {
+                            if (entry.isFolder) continue
+                            val entryBase = stripNumberedSuffixIfDuplicate(entry.name)
+                            if (entry.name.equals(fileName, ignoreCase = true) ||
+                                (entryBase != null && entryBase.equals(targetBase, ignoreCase = true))
+                            ) {
+                                matchedIds.add(entry.id)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return matchedIds.toList()
     }
 
     private fun findFileByNameInFolder(token: String, folderId: String, fileName: String): String? {
@@ -1235,6 +1506,22 @@ class FileJumpClient(context: Context) {
                 ?: obj.optJSONObject("file")
                 ?: obj
             dataObj.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractFileNameFromUploadJson(jsonStr: String): String? {
+        return try {
+            val obj = JSONObject(jsonStr.trim())
+            val dataObj = obj.optJSONObject("data")
+                ?: obj.optJSONObject("fileEntry")
+                ?: obj.optJSONObject("file")
+                ?: obj
+            dataObj.optString("name", "")
+                .ifBlank { dataObj.optString("file_name", "") }
+                .trim()
+                .takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null
         }

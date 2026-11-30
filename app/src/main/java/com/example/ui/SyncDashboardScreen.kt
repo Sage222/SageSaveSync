@@ -794,7 +794,7 @@ fun AddSyncPairDialog(
     var selectedTargetType by remember { mutableStateOf(SyncTargetType.HYBRID) }
     var selectedPolicy by remember { mutableStateOf(ConflictPolicy.KEEP_MOST_RECENT) }
     var selectedDirection by remember { mutableStateOf(SyncDirection.TWO_WAY) }
-    var autoSync by remember { mutableStateOf(true) }
+    var autoSync by remember { mutableStateOf(false) }
     var includeSubfolders by remember { mutableStateOf(true) }
     var storageDirs by remember { mutableStateOf<List<File>>(emptyList()) }
     var androidDataDirs by remember { mutableStateOf<List<File>>(emptyList()) }
@@ -982,7 +982,7 @@ fun AddSyncPairDialog(
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.testTag("confirm_create_pair_button")
             ) {
-                Text("Add & Sync Folder")
+                Text("Add Folder")
             }
         },
         dismissButton = {

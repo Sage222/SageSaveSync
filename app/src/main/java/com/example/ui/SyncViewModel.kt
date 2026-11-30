@@ -170,8 +170,6 @@ class SyncViewModel(
 
     init {
         fileEngine.initializeWifiDirect()
-        bootstrapDeviceAndFileJump()
-        startPeriodicFileJumpPolling()
     }
 
     fun refreshPermissionState() {
@@ -179,59 +177,7 @@ class SyncViewModel(
         val wasGranted = _hasAllFilesAccess.value
         _hasAllFilesAccess.value = granted
         if (granted && !wasGranted) {
-            _bannerNotice.value = "All Files Access granted! Syncing folders with FileJump (/SageSaveSync)..."
-            syncAllPairsNow()
-        }
-    }
-
-    private fun bootstrapDeviceAndFileJump() {
-        viewModelScope.launch {
-            registerLocalDeviceInManifest(syncedCount = fileJumpClient.manifestState.value.files.size.toLong())
-            if (fileJumpClient.getApiToken().isNotBlank()) {
-                val res = fileJumpClient.verifyConnectionAndEnsureRootFolder()
-                if (res.isSuccess) {
-                    fileJumpClient.pullManifestFromFileJump()
-                    autoMaterializeMissingFiles()
-                }
-            }
-        }
-    }
-
-    /**
-     * Periodically polls FileJump `/SageSaveSync/.sagesavesync_manifest.json` while the app is open
-     * so changes pushed by Device 1 to FileJump are automatically discovered and downloaded on Device 2.
-     */
-    private fun startPeriodicFileJumpPolling() {
-        viewModelScope.launch {
-            while (isActive) {
-                delay(18_000L)
-                if (fileJumpClient.getApiToken().isNotBlank() && !_transferProgress.value.isSyncing) {
-                    fileJumpClient.pullManifestFromFileJump()
-                    autoMaterializeMissingFiles()
-                }
-            }
-        }
-    }
-
-    private suspend fun autoMaterializeMissingFiles() {
-        val manifest = fileJumpClient.manifestState.value
-        for (pair in manifest.pairs) {
-            val canonicalRoot = File(fileEngine.resolveToCanonicalStoragePath(pair.localUri))
-            if (!canonicalRoot.exists()) {
-                try {
-                    canonicalRoot.mkdirs()
-                } catch (_: Exception) {
-                }
-            }
-            val pairFiles = manifest.files.filter { it.pairId == pair.id }
-            val needsSync = pairFiles.any { remote ->
-                val cacheKey = "${pair.id}:${remote.relativePath}"
-                val targetLocalFile = File(canonicalRoot, remote.relativePath)
-                !targetLocalFile.exists() || lastMaterializedHashPerFile[cacheKey] != remote.sha256Hash
-            }
-            if (needsSync && pair.autoSync) {
-                executeSyncForPair(pair)
-            }
+            _bannerNotice.value = "All Files Access granted. Tap 'Sync All Folders' whenever you are ready to sync."
         }
     }
 
@@ -254,11 +200,9 @@ class SyncViewModel(
     }
 
     /**
-     * Saves the FileJump API Token entered in the in-app Settings dialog, verifies the
-     * connection against `https://filejump.com/api/v1/folders`, creates `/SageSaveSync`,
-     * crawls the entire `/SageSaveSync` folder tree on FileJump, and automatically creates
-     * and downloads every discovered folder (like `DOS Games` or `Android/data/com.something.something`)
-     * to `/storage/emulated/0/<relativePath>`.
+     * Saves the FileJump API Token entered in the in-app Settings dialog and verifies the
+     * connection against `https://filejump.com/api/v1/folders`. Does not automatically run a sync
+     * until the user explicitly presses a Sync button.
      */
     fun saveAndTestFileJumpSettings(apiToken: String, syncAcrossDevices: Boolean = true) {
         viewModelScope.launch {
@@ -276,16 +220,10 @@ class SyncViewModel(
                     transport = "CLOUD",
                     action = "FILEJUMP_CONNECTED",
                     fileName = "/${FileJumpClient.ROOT_FOLDER_NAME}",
-                    details = "Connected to FileJump REST API v1 and verified root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId). Scanning remote folders...",
+                    details = "Connected to FileJump REST API v1 and verified root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId). Ready for manual sync.",
                     bytesTransferred = 0L
                 )
-                _bannerNotice.value = "Connected to FileJump (/SageSaveSync #$rootId)! Discovering remote folders & files..."
-                val pullRes = fileJumpClient.pullManifestFromFileJump()
-                val discoveredCount = pullRes.getOrNull()?.pairs?.size ?: 0
-                if (discoveredCount > 0) {
-                    _bannerNotice.value = "Discovered $discoveredCount folder(s) in FileJump /SageSaveSync! Downloading to Internal Storage..."
-                }
-                syncAllPairsNow()
+                _bannerNotice.value = "Connected to FileJump (/SageSaveSync #$rootId). Tap 'Sync All Folders' whenever you are ready to sync."
             }.onFailure { err ->
                 recordAuditLog(
                     pairId = "filejump_settings",
@@ -328,12 +266,6 @@ class SyncViewModel(
         includeSubfolders: Boolean
     ) {
         viewModelScope.launch {
-            // Pull latest FileJump tree first so if the folder already exists in /SageSaveSync on FileJump,
-            // we merge with its remote files instead of overwriting or ignoring them!
-            if (fileJumpClient.getApiToken().isNotBlank()) {
-                fileJumpClient.pullManifestFromFileJump()
-            }
-
             // Always normalize to the exact relative path from Internal Storage root (/storage/emulated/0/)
             // e.g. "DOS Games" or "Android/data/com.something.something"
             val relativeRootPath = fileEngine.extractRelativeStoragePath(
@@ -357,13 +289,13 @@ class SyncViewModel(
                 name = relativeRootPath,
                 localUri = canonicalPath,
                 targetType = targetType.name,
-                conflictPolicy = conflictPolicy.name,
+                conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
                 syncDirection = syncDirection.name,
-                autoSync = autoSync,
+                autoSync = false,
                 includeSubfolders = includeSubfolders,
                 fileCount = scanned.size.toLong(),
                 totalBytes = totalBytes,
-                lastSyncStatus = "IDLE",
+                lastSyncStatus = "READY_TO_SYNC",
                 lastSyncedDeviceName = currentDeviceName,
                 updatedEpochMs = System.currentTimeMillis()
             )
@@ -380,11 +312,10 @@ class SyncViewModel(
                 transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
                 action = "FOLDER_PAIR_ADDED",
                 fileName = canonicalPath,
-                details = "Configured 1:1 mirror between Internal Storage '$canonicalPath' and FileJump '/SageSaveSync/$relativeRootPath' (${scanned.size} local items, ${formatBytes(totalBytes)}) using ${conflictPolicy.label}.",
+                details = "Configured 1:1 mirror between Internal Storage '$canonicalPath' and FileJump '/SageSaveSync/$relativeRootPath' (${scanned.size} local items, ${formatBytes(totalBytes)}). Ready for manual sync.",
                 bytesTransferred = 0L
             )
-            _bannerNotice.value = "Syncing '$canonicalPath' ↔ FileJump '/SageSaveSync/$relativeRootPath'..."
-            executeSyncForPair(createdPair)
+            _bannerNotice.value = "Added '$canonicalPath' ↔ FileJump '/SageSaveSync/$relativeRootPath'. Tap 'Sync Now' when you are ready to sync."
         }
     }
 
@@ -535,9 +466,13 @@ class SyncViewModel(
             statusMessage = "Syncing '${pair.name}' with $backendName..."
         )
 
+        // Collapse any local numbered duplicate files (e.g. "test (1).txt" next to "test.txt") keeping the latest version
+        collapseLocalNumberedDuplicateFiles(rootDir, pair.includeSubfolders)
+
         val localScanned = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
         val existingCloudFiles = fileJumpClient.manifestState.value.files
             .filter { it.pairId == pair.id }
+        val previousWatchedMap = localDao.getFilesForPair(pair.id).associateBy { it.relativePath }
 
         val localMap = localScanned.associateBy { it.relativePath }
         val remoteMap = existingCloudFiles.associateBy { it.relativePath }
@@ -614,8 +549,6 @@ class SyncViewModel(
                             targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
                         )
                         if (written != null) {
-                            // If remoteFile was discovered directly from FileJump tree with asynthetic FJ_ hash,
-                            // update the manifest with its true SHA-256 hash so subsequent checks know it matches!
                             val resolvedHash = if (remoteFile.sha256Hash.startsWith("FJ_") && !written.isDirectory) {
                                 written.sha256Hash
                             } else {
@@ -652,21 +585,21 @@ class SyncViewModel(
                     }
                 }
 
-                // Case 3: Exists both locally and remotely -> Compare SHA-256 & Apply Keep-Most-Recent!
+                // Case 3: Exists both locally and remotely -> Compare real SHA-256 & Always Keep the Latest Version in-place!
                 localFile != null && remoteFile != null -> {
-                    // If remoteFile has a synthetic FJ_ hash from direct folder crawling and the sizes match,
-                    // adopt the local SHA-256 if timestamps match within 2 seconds
-                    val effectiveRemoteHash = if (
-                        remoteFile.sha256Hash.startsWith("FJ_") &&
-                        remoteFile.sizeBytes == localFile.sizeBytes &&
-                        kotlin.math.abs(remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) <= 2_000L
-                    ) {
-                        localFile.sha256Hash
+                    var preFetchedRemoteBytes: ByteArray? = null
+                    val effectiveRemoteHash = if (!localFile.isDirectory && remoteFile.sha256Hash.startsWith("FJ_")) {
+                        val downloaded = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
+                        preFetchedRemoteBytes = downloaded
+                        if (downloaded.isNotEmpty() || remoteFile.sizeBytes == 0L) {
+                            fileEngine.computeSha256(downloaded)
+                        } else {
+                            remoteFile.sha256Hash
+                        }
                     } else {
                         remoteFile.sha256Hash
                     }
 
-                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = effectiveRemoteHash
                     val remoteHasFileJumpId = remoteFile.fileJumpId.isNotBlank() ||
                         fileEngine.extractFileJumpId(remoteFile.contentPreview).isNotBlank()
                     if (!localFile.isDirectory && isFileJumpActive && !remoteHasFileJumpId && localFile.sha256Hash == effectiveRemoteHash) {
@@ -682,121 +615,86 @@ class SyncViewModel(
 
                     if (localFile.isDirectory || localFile.sha256Hash == effectiveRemoteHash) {
                         unchangedCount++
+                        lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = effectiveRemoteHash
                         if (remoteFile.sha256Hash != effectiveRemoteHash) {
                             updatedFilesForPair[relPath] = remoteFile.copy(sha256Hash = effectiveRemoteHash)
                         }
                         cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
                     } else {
-                        when (policy) {
-                            ConflictPolicy.KEEP_MOST_RECENT -> {
-                                if (localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs) {
-                                    val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
-                                    val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
-                                        pairFolderName = pair.name,
-                                        pairId = pair.id,
-                                        existingRemoteFile = remoteFile,
-                                        localItem = localFile,
-                                        version = remoteFile.version + 1L
-                                    )
-                                    updatedFilesForPair[relPath] = uploadedRecord
-                                    lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
-                                    conflictWinsCount++
-                                    uploadedCount++
-                                    bytesMoved += localFile.sizeBytes
-                                    cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
-                                    recordAuditLog(
-                                        pairId = pair.id,
-                                        pairName = pair.name,
-                                        level = "CONFLICT",
-                                        transport = transportLabel,
-                                        action = "KEEP_MOST_RECENT_LOCAL_WIN",
-                                        fileName = localFile.relativePath,
-                                        details = "KEEP MOST RECENT: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) replaced older revision in $storageSummary from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}).",
-                                        bytesTransferred = localFile.sizeBytes
-                                    )
-                                } else {
-                                    val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val rawBytes = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
-                                    val updatedLocal = fileEngine.writeLocalFileOrDirectory(
-                                        pairLocalUriOrPath = canonicalPath,
-                                        relativePath = remoteFile.relativePath,
-                                        fileName = remoteFile.fileName,
-                                        mimeType = remoteFile.mimeType,
-                                        rawBytes = rawBytes,
-                                        targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
-                                    )
-                                    val resolvedHash = updatedLocal?.sha256Hash ?: remoteFile.sha256Hash
-                                    updatedFilesForPair[relPath] = remoteFile.copy(sha256Hash = resolvedHash)
-                                    lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = resolvedHash
-                                    conflictWinsCount++
-                                    downloadedCount++
-                                    bytesMoved += rawBytes.size.toLong()
-                                    if (updatedLocal != null) {
-                                        cacheWatchedFileLocally(pair.id, updatedLocal, remoteFile.sourceDeviceName)
-                                    }
-                                    recordAuditLog(
-                                        pairId = pair.id,
-                                        pairName = pair.name,
-                                        level = "CONFLICT",
-                                        transport = transportLabel,
-                                        action = "KEEP_MOST_RECENT_REMOTE_WIN",
-                                        fileName = remoteFile.relativePath,
-                                        details = "KEEP MOST RECENT: Newer file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, +${"%.1f".format(deltaSec)}s newer) downloaded from $backendName and overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
-                                        bytesTransferred = rawBytes.size.toLong()
-                                    )
-                                }
-                            }
+                        // Content differs: determine which version is the latest using last-synced state + timestamps
+                        val prevWatched = previousWatchedMap[relPath]
+                        val lastSyncedHash = prevWatched?.sha256Hash
+                            ?: lastMaterializedHashPerFile["${pair.id}:$relPath"]
 
-                            ConflictPolicy.SOURCE_WINS -> {
-                                val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
-                                    pairFolderName = pair.name,
-                                    pairId = pair.id,
-                                    existingRemoteFile = remoteFile,
-                                    localItem = localFile,
-                                    version = remoteFile.version + 1L
-                                )
-                                updatedFilesForPair[relPath] = uploadedRecord
-                                conflictWinsCount++
-                                uploadedCount++
-                                bytesMoved += localFile.sizeBytes
-                                cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "CONFLICT",
-                                    transport = transportLabel,
-                                    action = "SOURCE_WINS_OVERWRITE",
-                                    fileName = localFile.relativePath,
-                                    details = "Local-Wins policy pushed '$canonicalPath/${localFile.relativePath}' to $storageSummary over remote version from ${remoteFile.sourceDeviceName}.",
-                                    bytesTransferred = localFile.sizeBytes
-                                )
-                            }
+                        val localUnchangedSinceLastSync = !lastSyncedHash.isNullOrBlank() &&
+                            localFile.sha256Hash == lastSyncedHash &&
+                            effectiveRemoteHash != lastSyncedHash
+                        val remoteUnchangedSinceLastSync = !lastSyncedHash.isNullOrBlank() &&
+                            effectiveRemoteHash == lastSyncedHash &&
+                            localFile.sha256Hash != lastSyncedHash
 
-                            ConflictPolicy.KEEP_BOTH -> {
-                                val conflictCopyName = "${remoteFile.fileName.substringBeforeLast('.')}_conflict_${remoteFile.sourceDeviceName.replace(" ", "_")}.${remoteFile.fileName.substringAfterLast('.', "bak")}"
-                                val rawBytes = downloadRemoteBytesFromFileJump(pair.name, remoteFile)
-                                fileEngine.writeLocalFileOrDirectory(
-                                    pairLocalUriOrPath = canonicalPath,
-                                    relativePath = conflictCopyName,
-                                    fileName = conflictCopyName,
-                                    mimeType = remoteFile.mimeType,
-                                    rawBytes = rawBytes,
-                                    targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
-                                )
-                                conflictWinsCount++
-                                downloadedCount++
-                                bytesMoved += rawBytes.size.toLong()
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "CONFLICT",
-                                    transport = transportLabel,
-                                    action = "KEEP_BOTH_BRANCHED",
-                                    fileName = localFile.relativePath,
-                                    details = "Keep-Both policy preserved local '${localFile.relativePath}' and saved remote revision as '$conflictCopyName'.",
-                                    bytesTransferred = rawBytes.size.toLong()
-                                )
+                        val isLocalLatest = when {
+                            localUnchangedSinceLastSync -> false
+                            remoteUnchangedSinceLastSync -> true
+                            policy == ConflictPolicy.SOURCE_WINS -> true
+                            else -> localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs
+                        }
+
+                        if (isLocalLatest) {
+                            val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
+                            val (uploadedRecord, storageSummary) = uploadLocalItemToFileJump(
+                                pairFolderName = pair.name,
+                                pairId = pair.id,
+                                existingRemoteFile = remoteFile,
+                                localItem = localFile,
+                                version = remoteFile.version + 1L
+                            )
+                            updatedFilesForPair[relPath] = uploadedRecord
+                            lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}"] = localFile.sha256Hash
+                            conflictWinsCount++
+                            uploadedCount++
+                            bytesMoved += localFile.sizeBytes
+                            cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
+                            recordAuditLog(
+                                pairId = pair.id,
+                                pairName = pair.name,
+                                level = "CONFLICT",
+                                transport = transportLabel,
+                                action = "KEEP_MOST_RECENT_LOCAL_WIN",
+                                fileName = localFile.relativePath,
+                                details = "KEEP LATEST VERSION: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, ${"%.1f".format(deltaSec)}s diff) replaced older revision in $storageSummary from ${remoteFile.sourceDeviceName}.",
+                                bytesTransferred = localFile.sizeBytes
+                            )
+                        } else {
+                            val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
+                            val rawBytes = preFetchedRemoteBytes ?: downloadRemoteBytesFromFileJump(pair.name, remoteFile)
+                            val updatedLocal = fileEngine.writeLocalFileOrDirectory(
+                                pairLocalUriOrPath = canonicalPath,
+                                relativePath = remoteFile.relativePath,
+                                fileName = remoteFile.fileName,
+                                mimeType = remoteFile.mimeType,
+                                rawBytes = rawBytes,
+                                targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
+                            )
+                            val resolvedHash = updatedLocal?.sha256Hash ?: effectiveRemoteHash
+                            updatedFilesForPair[relPath] = remoteFile.copy(sha256Hash = resolvedHash)
+                            lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}"] = resolvedHash
+                            conflictWinsCount++
+                            downloadedCount++
+                            bytesMoved += rawBytes.size.toLong()
+                            if (updatedLocal != null) {
+                                cacheWatchedFileLocally(pair.id, updatedLocal, remoteFile.sourceDeviceName)
                             }
+                            recordAuditLog(
+                                pairId = pair.id,
+                                pairName = pair.name,
+                                level = "CONFLICT",
+                                transport = transportLabel,
+                                action = "KEEP_MOST_RECENT_REMOTE_WIN",
+                                fileName = remoteFile.relativePath,
+                                details = "KEEP LATEST VERSION: Newer file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, ${"%.1f".format(deltaSec)}s diff) downloaded from $backendName and overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
+                                bytesTransferred = rawBytes.size.toLong()
+                            )
                         }
                     }
                 }
@@ -850,6 +748,79 @@ class SyncViewModel(
         )
         if (uploadedCount > 0 || downloadedCount > 0 || conflictWinsCount > 0) {
             _bannerNotice.value = summary
+        }
+    }
+
+    /**
+     * Collapses any local `name (1).ext` numbered duplicate files in `dir` when `name.ext` also exists
+     * in the same directory: overwrites `name.ext` with whichever version has the newer timestamp and
+     * deletes the `name (1).ext` duplicate.
+     */
+    private fun collapseLocalNumberedDuplicateFiles(dir: File, includeSubfolders: Boolean) {
+        try {
+            if (!dir.exists() || !dir.isDirectory) return
+            val children = dir.listFiles() ?: return
+            val files = children.filter { it.isFile }
+            if (files.size > 1) {
+                val exactNamesLower = files.map { it.name.lowercase() }.toSet()
+                val grouped = mutableMapOf<String, MutableList<File>>()
+                val targetBaseNames = mutableMapOf<String, String>()
+
+                for (f in files) {
+                    val baseCandidate = fileJumpClient.stripNumberedSuffixIfDuplicate(f.name)
+                    val useBase = if (baseCandidate != null && exactNamesLower.contains(baseCandidate.lowercase())) {
+                        baseCandidate
+                    } else {
+                        f.name
+                    }
+                    val key = useBase.lowercase()
+                    if (!targetBaseNames.containsKey(key) || useBase == baseCandidate) {
+                        targetBaseNames[key] = useBase
+                    }
+                    grouped.getOrPut(key) { mutableListOf() }.add(f)
+                }
+
+                for ((key, group) in grouped) {
+                    if (group.size <= 1) continue
+                    val targetName = targetBaseNames[key] ?: continue
+                    val newestFile = group.maxByOrNull { it.lastModified() } ?: group.first()
+                    val newestTimestamp = newestFile.lastModified()
+                    val newestBytes = try {
+                        newestFile.readBytes()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val canonicalBaseFile = File(dir, targetName)
+                    if (newestBytes != null && newestFile.absolutePath != canonicalBaseFile.absolutePath) {
+                        try {
+                            canonicalBaseFile.writeBytes(newestBytes)
+                            canonicalBaseFile.setLastModified(newestTimestamp)
+                        } catch (_: Exception) {
+                            if (canonicalBaseFile.exists()) canonicalBaseFile.delete()
+                            canonicalBaseFile.writeBytes(newestBytes)
+                            try {
+                                canonicalBaseFile.setLastModified(newestTimestamp)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    for (f in group) {
+                        if (!f.name.equals(targetName, ignoreCase = true)) {
+                            try {
+                                f.delete()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (includeSubfolders) {
+                children.filter { it.isDirectory }.forEach { sub ->
+                    collapseLocalNumberedDuplicateFiles(sub, true)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 

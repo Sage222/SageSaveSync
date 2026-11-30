@@ -561,7 +561,10 @@ class WifiDirectAndFileEngine(private val context: Context) {
 
             if (isDir) {
                 if (targetFile.exists() || targetFile.mkdirs()) {
-                    targetFile.setLastModified(targetLastModifiedEpochMs)
+                    try {
+                        targetFile.setLastModified(targetLastModifiedEpochMs)
+                    } catch (_: Exception) {
+                    }
                     return@withContext ScannedFileItem(
                         relativePath = cleanRelPath,
                         fileName = fileName,
@@ -577,9 +580,27 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 }
             } else {
                 targetFile.parentFile?.mkdirs()
-                targetFile.writeBytes(rawBytes)
-                targetFile.setLastModified(targetLastModifiedEpochMs)
-                return@withContext scanLocalFile(targetFile, rootDir)
+                try {
+                    targetFile.writeBytes(rawBytes)
+                } catch (_: Exception) {
+                    // On Android 11+ FUSE, overwriting an existing file created by another app (e.g. text editor)
+                    // can throw EACCES unless the existing file is deleted first before creating the replacement.
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    targetFile.writeBytes(rawBytes)
+                }
+                try {
+                    targetFile.setLastModified(targetLastModifiedEpochMs)
+                } catch (_: Exception) {
+                }
+                cleanupLocalNumberedDuplicatesForBaseFile(targetFile)
+                val scanned = scanLocalFile(targetFile, rootDir)
+                return@withContext if (targetLastModifiedEpochMs > 0L) {
+                    scanned.copy(lastModifiedEpochMs = targetLastModifiedEpochMs)
+                } else {
+                    scanned
+                }
             }
         } catch (directError: Exception) {
             Log.w("FileEngine", "Direct File write to $canonicalBase/$cleanRelPath failed (${directError.message}), trying SAF/fallback")
@@ -630,13 +651,52 @@ class WifiDirectAndFileEngine(private val context: Context) {
                 )
             } else {
                 targetFile.parentFile?.mkdirs()
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
                 targetFile.writeBytes(rawBytes)
-                targetFile.setLastModified(targetLastModifiedEpochMs)
-                return@withContext scanLocalFile(targetFile, fallbackRoot)
+                try {
+                    targetFile.setLastModified(targetLastModifiedEpochMs)
+                } catch (_: Exception) {
+                }
+                val scanned = scanLocalFile(targetFile, fallbackRoot)
+                return@withContext if (targetLastModifiedEpochMs > 0L) {
+                    scanned.copy(lastModifiedEpochMs = targetLastModifiedEpochMs)
+                } else {
+                    scanned
+                }
             }
         } catch (e2: Exception) {
             Log.e("FileEngine", "Fallback write also failed for $relativePath", e2)
             return@withContext null
+        }
+    }
+
+    /**
+     * Removes any stale `base (1).ext` numbered duplicate files in the same local directory when
+     * `base.ext` is written or updated.
+     */
+    private fun cleanupLocalNumberedDuplicatesForBaseFile(targetFile: File) {
+        try {
+            val parent = targetFile.parentFile ?: return
+            val name = targetFile.name
+            // Only clean up if targetFile itself is NOT a numbered name
+            val numberedRegex = Regex("""^(.+?)\s*\(\d+\)(\.[^.]+)?$""")
+            if (numberedRegex.matches(name)) return
+
+            val dotIdx = name.lastIndexOf('.')
+            val basePart = if (dotIdx > 0) name.substring(0, dotIdx) else name
+            val extPart = if (dotIdx > 0) name.substring(dotIdx) else ""
+            val dupPattern = Regex(
+                "^" + Regex.escape(basePart) + """\s*\(\d+\)""" + Regex.escape(extPart) + "$",
+                RegexOption.IGNORE_CASE
+            )
+            parent.listFiles()?.forEach { sibling ->
+                if (sibling.isFile && sibling.name != name && dupPattern.matches(sibling.name)) {
+                    sibling.delete()
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -689,16 +749,34 @@ class WifiDirectAndFileEngine(private val context: Context) {
             }
 
             val leafName = segments.last()
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
             val existingFileId = findSafChildDocId(treeUri, currentDocId, leafName)
-            val targetFileUri = if (existingFileId != null) {
-                DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFileId)
-            } else {
-                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
-                DocumentsContract.createDocument(resolver, parentDocUri, mimeType, leafName) ?: return null
+            var wroteSuccessfully = false
+
+            if (existingFileId != null) {
+                val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFileId)
+                try {
+                    resolver.openOutputStream(existingUri, "wt")?.use { out ->
+                        out.write(rawBytes)
+                        wroteSuccessfully = true
+                    }
+                } catch (_: Exception) {
+                }
+                if (!wroteSuccessfully) {
+                    // Delete the existing document before creating a new one so SAF never renames to "name (1).ext"
+                    try {
+                        DocumentsContract.deleteDocument(resolver, existingUri)
+                    } catch (_: Exception) {
+                    }
+                }
             }
 
-            resolver.openOutputStream(targetFileUri, "wt")?.use { out ->
-                out.write(rawBytes)
+            if (!wroteSuccessfully) {
+                val createdFileUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, leafName)
+                    ?: return null
+                resolver.openOutputStream(createdFileUri, "wt")?.use { out ->
+                    out.write(rawBytes)
+                }
             }
 
             ScannedFileItem(
