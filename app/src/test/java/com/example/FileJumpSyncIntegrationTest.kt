@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import android.os.Looper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -12,6 +13,7 @@ import com.example.data.SyncPair
 import com.example.data.SyncTargetType
 import com.example.data.WifiDirectAndFileEngine
 import com.example.data.ZipArchiveEngine
+import com.example.sync.SyncKeepAwakeService
 import com.example.ui.SyncViewModel
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -28,6 +30,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -35,6 +38,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -420,6 +424,63 @@ class FileJumpSyncIntegrationTest {
         vmA.syncSinglePairNow(pair)
         waitUntilSyncIdle(vmA)
         assertEquals("Second sync must find ZIP on strict server and skip with 0 uploads", 0, mockServer.nonManifestUploadCount.get())
+    }
+
+    @Test
+    fun `keep-awake foreground service starts during sync, stops cleanly after finish, and dispatches notification Cancel Sync action`() = runBlocking {
+        val vmA = buildDeviceViewModel(dbA, "dev_a_fj_prefs", "dev_a_zip_prefs")
+        val dirA = File(tempRoot, "keepAwake/GameFolder").apply { mkdirs() }
+        File(dirA, "save.bin").writeBytes(ByteArray(32 * 1024) { it.toByte() })
+
+        val pair = SyncPair(
+            id = vmA.fileEngine.buildCanonicalPairId("GameFolder"),
+            name = "GameFolder",
+            localUri = dirA.absolutePath,
+            targetType = SyncTargetType.CLOUD.name,
+            conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+            syncDirection = SyncDirection.TWO_WAY.name,
+            autoSync = false,
+            includeSubfolders = true
+        )
+
+        vmA.syncSinglePairNow(pair)
+        waitUntilSyncIdle(vmA)
+
+        // After sync completes, keep-awake session and fallback wake locks must be cleanly released
+        assertFalse(
+            "Keep-awake session must stop after sync completes",
+            SyncKeepAwakeService.isKeepAwakeSessionActive()
+        )
+
+        // Directly verify SyncKeepAwakeService foreground promotion and Cancel Sync notification action
+        val cancelTriggered = AtomicBoolean(false)
+        SyncKeepAwakeService.startKeepAwake(
+            context = context,
+            title = "Uploading ZIP (v1) • GameFolder",
+            message = "Uploading 10 MB / 20 MB (50%)",
+            onCancel = { cancelTriggered.set(true) }
+        )
+        assertTrue("Keep-awake session must be active after startKeepAwake", SyncKeepAwakeService.isKeepAwakeSessionActive())
+
+        val startIntent = Intent(context, SyncKeepAwakeService::class.java).apply {
+            action = SyncKeepAwakeService.ACTION_START_SYNC
+        }
+        val controller = Robolectric.buildService(SyncKeepAwakeService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
+        assertTrue("SyncKeepAwakeService must be running in foreground", SyncKeepAwakeService.isServiceRunning)
+
+        val cancelIntent = Intent(context, SyncKeepAwakeService::class.java).apply {
+            action = SyncKeepAwakeService.ACTION_CANCEL_SYNC
+        }
+        controller.get().onStartCommand(cancelIntent, 0, 2)
+        assertTrue("Notification Cancel Sync action must invoke registered cancel callback", cancelTriggered.get())
+        assertFalse("Service must clear running flag after Cancel Sync", SyncKeepAwakeService.isServiceRunning)
+
+        SyncKeepAwakeService.stopKeepAwake(context)
+        assertFalse("Keep-awake session must be inactive after stopKeepAwake", SyncKeepAwakeService.isKeepAwakeSessionActive())
+        controller.destroy()
+        Unit
     }
 
     /**

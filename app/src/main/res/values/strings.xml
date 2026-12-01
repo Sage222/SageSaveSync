@@ -15,4 +15,11 @@
     <string name="discover_peers">Scan Wi-Fi Direct</string>
     <string name="start_p2p_server">Host Local Socket</string>
     <string name="settings_title">SageSaveSync Settings</string>
+    <string name="sync_notification_channel_name">Active Folder Sync</string>
+    <string name="sync_notification_channel_desc">Keeps folder ZIP uploads and downloads running even if the screen turns off.</string>
+    <string name="sync_notification_title_default">SageSaveSync Active</string>
+    <string name="sync_notification_text_preparing">Keeping tablet awake while syncing…</string>
+    <string name="sync_notification_cancel_action">Cancel Sync</string>
+    <string name="sync_notification_complete_title">SageSaveSync Complete</string>
+    <string name="sync_notification_failed_title">SageSaveSync Issue</string>
 </resources>

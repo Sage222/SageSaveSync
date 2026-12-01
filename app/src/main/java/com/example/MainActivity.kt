@@ -1,10 +1,18 @@
 package com.example
 
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -244,6 +252,40 @@ fun SageSaveSyncShell() {
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var selectedExplorerPairId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var promptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+
+    // Keep tablet/phone screen awake while actively zipping, uploading, downloading, or extracting
+    val hostActivity = context as? Activity
+    DisposableEffect(hostActivity, transferProgress.isSyncing) {
+        val window = hostActivity?.window
+        if (transferProgress.isSyncing) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Request POST_NOTIFICATIONS on Android 13+ so the active sync foreground notification is visible
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Foreground sync service still runs regardless of permission choice
+    }
+    val requestNotificationPermissionIfNeeded: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !promptedNotificationPermission &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            promptedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     if (showSettingsDialog) {
         SageSaveSyncSettingsDialog(
@@ -353,7 +395,10 @@ fun SageSaveSyncShell() {
                             }
                         }
                         IconButton(
-                            onClick = { viewModel.syncAllPairsNow() },
+                            onClick = {
+                                requestNotificationPermissionIfNeeded()
+                                viewModel.syncAllPairsNow()
+                            },
                             modifier = Modifier.testTag("topbar_sync_all_button")
                         ) {
                             Icon(
@@ -492,9 +537,15 @@ fun SageSaveSyncShell() {
                                 onOpenSettings = {
                                     showSettingsDialog = true
                                 },
-                                onSyncAllNow = { viewModel.syncAllPairsNow() },
+                                onSyncAllNow = {
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.syncAllPairsNow()
+                                },
                                 onCancelSync = { viewModel.cancelActiveSync() },
-                                onSyncSinglePair = { pair -> viewModel.syncSinglePairNow(pair) },
+                                onSyncSinglePair = { pair ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.syncSinglePairNow(pair)
+                                },
                                 onCreateSyncPair = { name, uri, targetType, policy, direction, auto, sub ->
                                     viewModel.createNewSyncPair(
                                         name = name,
@@ -533,7 +584,10 @@ fun SageSaveSyncShell() {
                                         simulateOrigin = origin
                                     )
                                 },
-                                onSyncPairNow = { pair -> viewModel.syncSinglePairNow(pair) }
+                                onSyncPairNow = { pair ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.syncSinglePairNow(pair)
+                                }
                             )
 
                             2 -> WifiDirectAndPeersTab(

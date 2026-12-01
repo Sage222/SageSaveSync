@@ -22,6 +22,7 @@ import com.example.data.WifiDirectAndFileEngine
 import com.example.data.WifiDirectPeerUi
 import com.example.data.WifiDirectState
 import com.example.data.ZipArchiveEngine
+import com.example.sync.SyncKeepAwakeService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -392,6 +393,23 @@ class SyncViewModel(
         }
     }
 
+    private fun setTransferProgress(next: ActiveTransferProgress) {
+        _transferProgress.value = next
+        if (next.isSyncing) {
+            val pct = (next.progressFraction * 100f).toInt().coerceIn(0, 100)
+            val indeterminate = next.totalBytes <= 0L &&
+                (next.stageLabel.equals("Scanning", ignoreCase = true) || next.stageLabel.isBlank())
+            SyncKeepAwakeService.updateProgress(
+                context = fileEngine.appContext,
+                stageLabel = next.stageLabel,
+                pairName = next.currentPairName,
+                statusMessage = next.statusMessage,
+                progressPercent = pct,
+                indeterminate = indeterminate
+            )
+        }
+    }
+
     /**
      * Safely cancels an active synchronization transfer immediately, aborting any in-flight ZIP
      * stream or HTTP transfer and cleaning up temporary cache archives without altering cloud state.
@@ -400,9 +418,11 @@ class SyncViewModel(
         cancelRequested = true
         fileJumpClient.cancelActiveTransferCall()
         activeSyncJob?.cancel()
-        _transferProgress.value = _transferProgress.value.copy(
-            stageLabel = "Canceling",
-            statusMessage = "Canceling sync & cleaning up temporary ZIP..."
+        setTransferProgress(
+            _transferProgress.value.copy(
+                stageLabel = "Canceling",
+                statusMessage = "Canceling sync & cleaning up temporary ZIP..."
+            )
         )
         _bannerNotice.value = "Canceling active sync..."
     }
@@ -412,16 +432,25 @@ class SyncViewModel(
         cancelRequested = false
         fileJumpClient.resetCancellation()
         activeSyncJob = viewModelScope.launch {
+            var shouldPostCompletionNotice = false
+            SyncKeepAwakeService.startKeepAwake(
+                context = fileEngine.appContext,
+                title = "Syncing All Folders",
+                message = "Keeping tablet awake while checking FileJump /SageSaveSync...",
+                onCancel = { cancelActiveSync() }
+            )
             try {
                 if (fileJumpClient.getApiToken().isNotBlank()) {
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Scanning",
-                        currentPairName = "FileJump /SageSaveSync",
-                        currentFileName = "Checking manifest & latest ZIP archives...",
-                        processedFiles = 0,
-                        totalFiles = 1,
-                        statusMessage = "Checking FileJump /SageSaveSync manifest & ZIP archives..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Scanning",
+                            currentPairName = "FileJump /SageSaveSync",
+                            currentFileName = "Checking manifest & latest ZIP archives...",
+                            processedFiles = 0,
+                            totalFiles = 1,
+                            statusMessage = "Checking FileJump /SageSaveSync manifest & ZIP archives..."
+                        )
                     )
                     val pullRes = fileJumpClient.pullManifestFromFileJump()
                     if (pullRes.isFailure) {
@@ -441,6 +470,7 @@ class SyncViewModel(
                             statusMessage = "Sync failed: $errMsg"
                         )
                         _bannerNotice.value = "FileJump scan failed: $errMsg"
+                        shouldPostCompletionNotice = true
                         return@launch
                     }
                 }
@@ -454,16 +484,31 @@ class SyncViewModel(
                     }
                     return@launch
                 }
+                shouldPostCompletionNotice = true
                 for (pair in pairs) {
                     if (cancelRequested || !isActive) break
                     executeSyncForPair(pair)
                 }
             } catch (_: CancellationException) {
+                shouldPostCompletionNotice = false
                 _transferProgress.value = _transferProgress.value.copy(
                     isSyncing = false,
                     stageLabel = "",
                     statusMessage = "Sync canceled"
                 )
+            } finally {
+                withContext(NonCancellable) {
+                    val finalMsg = _transferProgress.value.statusMessage.takeIf {
+                        shouldPostCompletionNotice && it.isNotBlank() && !it.startsWith("Idle")
+                    }
+                    val isErr = finalMsg != null &&
+                        (finalMsg.contains("failed", ignoreCase = true) || finalMsg.contains("error", ignoreCase = true))
+                    SyncKeepAwakeService.stopKeepAwake(
+                        context = fileEngine.appContext,
+                        finalSummary = finalMsg,
+                        isError = isErr
+                    )
+                }
             }
         }
     }
@@ -473,16 +518,25 @@ class SyncViewModel(
         cancelRequested = false
         fileJumpClient.resetCancellation()
         activeSyncJob = viewModelScope.launch {
+            var shouldPostCompletionNotice = false
+            SyncKeepAwakeService.startKeepAwake(
+                context = fileEngine.appContext,
+                title = "Syncing ${pair.name}",
+                message = "Keeping tablet awake while checking FileJump /SageSaveSync...",
+                onCancel = { cancelActiveSync() }
+            )
             try {
                 if (fileJumpClient.getApiToken().isNotBlank()) {
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Scanning",
-                        currentPairName = pair.name,
-                        currentFileName = "Checking FileJump /SageSaveSync for '${pair.name}'...",
-                        processedFiles = 0,
-                        totalFiles = 1,
-                        statusMessage = "Checking FileJump /SageSaveSync manifest for '${pair.name}'..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Scanning",
+                            currentPairName = pair.name,
+                            currentFileName = "Checking FileJump /SageSaveSync for '${pair.name}'...",
+                            processedFiles = 0,
+                            totalFiles = 1,
+                            statusMessage = "Checking FileJump /SageSaveSync manifest for '${pair.name}'..."
+                        )
                     )
                     val pullRes = fileJumpClient.pullManifestFromFileJump()
                     if (pullRes.isFailure) {
@@ -503,18 +557,34 @@ class SyncViewModel(
                             statusMessage = "Sync failed: $errMsg"
                         )
                         _bannerNotice.value = "FileJump scan failed: $errMsg"
+                        shouldPostCompletionNotice = true
                         return@launch
                     }
                 }
                 if (!cancelRequested && isActive) {
+                    shouldPostCompletionNotice = true
                     executeSyncForPair(pair)
                 }
             } catch (_: CancellationException) {
+                shouldPostCompletionNotice = false
                 _transferProgress.value = _transferProgress.value.copy(
                     isSyncing = false,
                     stageLabel = "",
                     statusMessage = "Sync canceled"
                 )
+            } finally {
+                withContext(NonCancellable) {
+                    val finalMsg = _transferProgress.value.statusMessage.takeIf {
+                        shouldPostCompletionNotice && it.isNotBlank() && !it.startsWith("Idle")
+                    }
+                    val isErr = finalMsg != null &&
+                        (finalMsg.contains("failed", ignoreCase = true) || finalMsg.contains("error", ignoreCase = true))
+                    SyncKeepAwakeService.stopKeepAwake(
+                        context = fileEngine.appContext,
+                        finalSummary = finalMsg,
+                        isError = isErr
+                    )
+                }
             }
         }
     }
@@ -605,16 +675,18 @@ class SyncViewModel(
         }
 
         // Stage 1: Scanning & Fingerprinting
-        _transferProgress.value = ActiveTransferProgress(
-            isSyncing = true,
-            stageLabel = "Scanning",
-            currentPairName = effectivePair.name,
-            currentFileName = "Scanning $canonicalPath & checking version...",
-            processedFiles = 0,
-            totalFiles = 1,
-            transferredBytes = 0L,
-            totalBytes = effectivePair.totalBytes.coerceAtLeast(0L),
-            statusMessage = "Scanning '${effectivePair.name}' and verifying latest ZIP version..."
+        setTransferProgress(
+            ActiveTransferProgress(
+                isSyncing = true,
+                stageLabel = "Scanning",
+                currentPairName = effectivePair.name,
+                currentFileName = "Scanning $canonicalPath & checking version...",
+                processedFiles = 0,
+                totalFiles = 1,
+                transferredBytes = 0L,
+                totalBytes = effectivePair.totalBytes.coerceAtLeast(0L),
+                statusMessage = "Scanning '${effectivePair.name}' and verifying latest ZIP version..."
+            )
         )
 
         collapseLocalNumberedDuplicateFiles(rootDir, effectivePair.includeSubfolders)
@@ -763,16 +835,18 @@ class SyncViewModel(
                     val archiveFileName = zipEngine.buildVersionedArchiveFileName(effectivePair.id, effectivePair.name, nextVersion)
 
                     // Stage 2: Fast ZIP Packaging
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Zipping (v$nextVersion)",
-                        currentPairName = effectivePair.name,
-                        currentFileName = "Creating $archiveFileName...",
-                        processedFiles = 0,
-                        totalFiles = localScanned.size.coerceAtLeast(1),
-                        transferredBytes = 0L,
-                        totalBytes = localSnapshot.totalBytes.coerceAtLeast(1L),
-                        statusMessage = "Zipping '${effectivePair.name}' (fast compression)..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Zipping (v$nextVersion)",
+                            currentPairName = effectivePair.name,
+                            currentFileName = "Creating $archiveFileName...",
+                            processedFiles = 0,
+                            totalFiles = localScanned.size.coerceAtLeast(1),
+                            transferredBytes = 0L,
+                            totalBytes = localSnapshot.totalBytes.coerceAtLeast(1L),
+                            statusMessage = "Zipping '${effectivePair.name}' (fast compression)..."
+                        )
                     )
 
                     val zipBuild = zipEngine.zipScannedItemsToTempFile(
@@ -781,14 +855,16 @@ class SyncViewModel(
                         isCancelled = { cancelRequested },
                         onProgress = { processedBytes, totalBytes, currentItem, processedItems, totalItems ->
                             val pct = if (totalBytes > 0L) ((processedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 100
-                            _transferProgress.value = _transferProgress.value.copy(
-                                stageLabel = "Zipping (v$nextVersion)",
-                                currentFileName = currentItem,
-                                processedFiles = processedItems,
-                                totalFiles = totalItems,
-                                transferredBytes = processedBytes,
-                                totalBytes = totalBytes.coerceAtLeast(1L),
-                                statusMessage = "Zipping $currentItem • ${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} ($pct%)"
+                            setTransferProgress(
+                                _transferProgress.value.copy(
+                                    stageLabel = "Zipping (v$nextVersion)",
+                                    currentFileName = currentItem,
+                                    processedFiles = processedItems,
+                                    totalFiles = totalItems,
+                                    transferredBytes = processedBytes,
+                                    totalBytes = totalBytes.coerceAtLeast(1L),
+                                    statusMessage = "Zipping $currentItem • ${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} ($pct%)"
+                                )
                             )
                         }
                     ).getOrElse { err ->
@@ -810,16 +886,18 @@ class SyncViewModel(
 
                     // Stage 3: Streaming Upload of Single ZIP directly into /SageSaveSync
                     val zipSize = zipBuild.compressedSizeBytes
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Uploading ZIP (v$nextVersion)",
-                        currentPairName = effectivePair.name,
-                        currentFileName = archiveFileName,
-                        processedFiles = 0,
-                        totalFiles = 1,
-                        transferredBytes = 0L,
-                        totalBytes = zipSize.coerceAtLeast(1L),
-                        statusMessage = "Uploading $archiveFileName (${formatBytes(zipSize)}) to /SageSaveSync..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Uploading ZIP (v$nextVersion)",
+                            currentPairName = effectivePair.name,
+                            currentFileName = archiveFileName,
+                            processedFiles = 0,
+                            totalFiles = 1,
+                            transferredBytes = 0L,
+                            totalBytes = zipSize.coerceAtLeast(1L),
+                            statusMessage = "Uploading $archiveFileName (${formatBytes(zipSize)}) to /SageSaveSync..."
+                        )
                     )
 
                     val uploadedFileJumpId = fileJumpClient.uploadZipArchiveToRoot(
@@ -827,14 +905,16 @@ class SyncViewModel(
                         zipFile = zipBuild.zipFile,
                         onProgressBytes = { sentBytes ->
                             val pct = if (zipSize > 0L) ((sentBytes * 100L) / zipSize).toInt().coerceIn(0, 100) else 100
-                            _transferProgress.value = _transferProgress.value.copy(
-                                stageLabel = "Uploading ZIP (v$nextVersion)",
-                                currentFileName = archiveFileName,
-                                processedFiles = if (sentBytes >= zipSize) 1 else 0,
-                                totalFiles = 1,
-                                transferredBytes = sentBytes.coerceAtMost(zipSize),
-                                totalBytes = zipSize.coerceAtLeast(1L),
-                                statusMessage = "Uploading $archiveFileName • ${formatBytes(sentBytes)} / ${formatBytes(zipSize)} ($pct%)"
+                            setTransferProgress(
+                                _transferProgress.value.copy(
+                                    stageLabel = "Uploading ZIP (v$nextVersion)",
+                                    currentFileName = archiveFileName,
+                                    processedFiles = if (sentBytes >= zipSize) 1 else 0,
+                                    totalFiles = 1,
+                                    transferredBytes = sentBytes.coerceAtMost(zipSize),
+                                    totalBytes = zipSize.coerceAtLeast(1L),
+                                    statusMessage = "Uploading $archiveFileName • ${formatBytes(sentBytes)} / ${formatBytes(zipSize)} ($pct%)"
+                                )
                             )
                         }
                     ).getOrElse { err ->
@@ -995,16 +1075,18 @@ class SyncViewModel(
                     tempZipFile = downloadDest
 
                     // Stage 2: Streaming Download of Latest ZIP from /SageSaveSync
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Downloading ZIP (v$cloudVersion)",
-                        currentPairName = effectivePair.name,
-                        currentFileName = archiveFileName,
-                        processedFiles = 0,
-                        totalFiles = 1,
-                        transferredBytes = 0L,
-                        totalBytes = expectedZipSize,
-                        statusMessage = "Downloading $archiveFileName (v$cloudVersion) from /SageSaveSync..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Downloading ZIP (v$cloudVersion)",
+                            currentPairName = effectivePair.name,
+                            currentFileName = archiveFileName,
+                            processedFiles = 0,
+                            totalFiles = 1,
+                            transferredBytes = 0L,
+                            totalBytes = expectedZipSize,
+                            statusMessage = "Downloading $archiveFileName (v$cloudVersion) from /SageSaveSync..."
+                        )
                     )
 
                     val downloadedZip = fileJumpClient.downloadZipArchiveToTempFile(
@@ -1014,14 +1096,16 @@ class SyncViewModel(
                         onProgressBytes = { receivedBytes ->
                             val denom = maxOf(expectedZipSize, receivedBytes, 1L)
                             val pct = ((receivedBytes * 100L) / denom).toInt().coerceIn(0, 100)
-                            _transferProgress.value = _transferProgress.value.copy(
-                                stageLabel = "Downloading ZIP (v$cloudVersion)",
-                                currentFileName = archiveFileName,
-                                processedFiles = 0,
-                                totalFiles = 1,
-                                transferredBytes = receivedBytes,
-                                totalBytes = denom,
-                                statusMessage = "Downloading $archiveFileName • ${formatBytes(receivedBytes)} / ${formatBytes(denom)} ($pct%)"
+                            setTransferProgress(
+                                _transferProgress.value.copy(
+                                    stageLabel = "Downloading ZIP (v$cloudVersion)",
+                                    currentFileName = archiveFileName,
+                                    processedFiles = 0,
+                                    totalFiles = 1,
+                                    transferredBytes = receivedBytes,
+                                    totalBytes = denom,
+                                    statusMessage = "Downloading $archiveFileName • ${formatBytes(receivedBytes)} / ${formatBytes(denom)} ($pct%)"
+                                )
                             )
                         }
                     ).getOrElse { err ->
@@ -1042,16 +1126,18 @@ class SyncViewModel(
 
                     // Stage 3: Safe Merge Extraction to Exact Same Storage Path
                     val downloadedSize = downloadedZip.length()
-                    _transferProgress.value = ActiveTransferProgress(
-                        isSyncing = true,
-                        stageLabel = "Extracting (v$cloudVersion)",
-                        currentPairName = effectivePair.name,
-                        currentFileName = "Extracting to $canonicalPath...",
-                        processedFiles = 0,
-                        totalFiles = effectivePair.fileCount.toInt().coerceAtLeast(1),
-                        transferredBytes = 0L,
-                        totalBytes = maxOf(effectivePair.totalBytes, downloadedSize, 1L),
-                        statusMessage = "Extracting $archiveFileName into '$canonicalPath' (keeping extra local files)..."
+                    setTransferProgress(
+                        ActiveTransferProgress(
+                            isSyncing = true,
+                            stageLabel = "Extracting (v$cloudVersion)",
+                            currentPairName = effectivePair.name,
+                            currentFileName = "Extracting to $canonicalPath...",
+                            processedFiles = 0,
+                            totalFiles = effectivePair.fileCount.toInt().coerceAtLeast(1),
+                            transferredBytes = 0L,
+                            totalBytes = maxOf(effectivePair.totalBytes, downloadedSize, 1L),
+                            statusMessage = "Extracting $archiveFileName into '$canonicalPath' (keeping extra local files)..."
+                        )
                     )
 
                     val extractRes = zipEngine.extractZipToLocalFolder(
@@ -1063,14 +1149,16 @@ class SyncViewModel(
                         onProgress = { extractedBytes, estimatedTotal, currentEntry, extractedCount ->
                             val denom = maxOf(estimatedTotal, extractedBytes, 1L)
                             val pct = ((extractedBytes * 100L) / denom).toInt().coerceIn(0, 100)
-                            _transferProgress.value = _transferProgress.value.copy(
-                                stageLabel = "Extracting (v$cloudVersion)",
-                                currentFileName = currentEntry,
-                                processedFiles = extractedCount,
-                                totalFiles = maxOf(effectivePair.fileCount.toInt(), extractedCount, 1),
-                                transferredBytes = extractedBytes,
-                                totalBytes = denom,
-                                statusMessage = "Extracting $currentEntry • ${formatBytes(extractedBytes)} / ${formatBytes(denom)} ($pct%)"
+                            setTransferProgress(
+                                _transferProgress.value.copy(
+                                    stageLabel = "Extracting (v$cloudVersion)",
+                                    currentFileName = currentEntry,
+                                    processedFiles = extractedCount,
+                                    totalFiles = maxOf(effectivePair.fileCount.toInt(), extractedCount, 1),
+                                    transferredBytes = extractedBytes,
+                                    totalBytes = denom,
+                                    statusMessage = "Extracting $currentEntry • ${formatBytes(extractedBytes)} / ${formatBytes(denom)} ($pct%)"
+                                )
                             )
                         }
                     ).getOrElse { err ->
@@ -1532,6 +1620,7 @@ class SyncViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        SyncKeepAwakeService.stopKeepAwake(fileEngine.appContext)
         fileEngine.cleanup()
     }
 
