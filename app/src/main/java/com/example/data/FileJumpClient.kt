@@ -66,11 +66,12 @@ private data class PaginatedFetchResult(
 
 class FileJumpClient(
     context: Context,
-    private val baseUrl: String = BASE_URL
+    private val baseUrl: String = BASE_URL,
+    prefsName: String = PREFS_NAME
 ) {
 
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = appContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     private val manifestMutex = Mutex()
     private val fileEngine = WifiDirectAndFileEngine(appContext)
 
@@ -348,9 +349,13 @@ class FileJumpClient(
     private fun normalizeManifestState(state: FileJumpManifestState): FileJumpManifestState {
         val oldIdToCanonicalId = mutableMapOf<String, String>()
         val normalizedPairs = state.pairs.map { p ->
-            val relRoot = fileEngine.extractRelativeStoragePath(
-                if (p.localUri.isNotBlank()) p.localUri else p.name
-            )
+            val relRoot = if (p.name.isNotBlank() && !p.name.startsWith("/") && !p.name.startsWith("content://")) {
+                fileEngine.extractRelativeStoragePath(p.name)
+            } else {
+                fileEngine.extractRelativeStoragePath(
+                    if (p.localUri.isNotBlank()) p.localUri else p.name
+                )
+            }
             val canonicalId = fileEngine.buildCanonicalPairId(relRoot)
             val canonicalLocalPath = fileEngine.resolveRelativePathToLocalStorage(relRoot)
             oldIdToCanonicalId[p.id] = canonicalId
@@ -361,7 +366,13 @@ class FileJumpClient(
             )
         }
             .groupBy { it.id }
-            .map { (_, list) -> list.maxByOrNull { it.updatedEpochMs } ?: list.first() }
+            .map { (_, list) ->
+                list.sortedWith(
+                    compareByDescending<SyncPair> { it.archiveVersion }
+                        .thenByDescending { it.archiveFileJumpId.isNotBlank() }
+                        .thenByDescending { it.updatedEpochMs }
+                ).first()
+            }
             .sortedByDescending { it.updatedEpochMs }
 
         val normalizedFiles = state.files.map { f ->
@@ -465,12 +476,8 @@ class FileJumpClient(
     }
 
     /**
-     * Pulls `/SageSaveSync/.sagesavesync_manifest.json` AND directly crawls the live folder & file
-     * tree inside `SageSaveSync/` on FileJump across all paginated pages (`page=1..last_page`).
-     *
-     * CRITICAL: Always re-verifies `/SageSaveSync` root folder ID against live FileJump `/folders`
-     * so deleting/recreating `/SageSaveSync` on FileJump never leaves a stale cached folder ID,
-     * and `crawledManifest.files` is the authoritative live set of remote items.
+     * Pulls `/SageSaveSync/.sagesavesync_manifest.json` AND verifies the live flat `.zip` archive
+     * entries directly inside `/SageSaveSync` — performing ZERO subfolder API calls.
      */
     suspend fun pullManifestFromFileJump(): Result<FileJumpManifestState> = manifestMutex.withLock {
         val token = getApiToken()
@@ -480,19 +487,28 @@ class FileJumpClient(
 
         withContext(Dispatchers.IO) {
             try {
-                // Start each sync with fresh caches so live FileJump state is queried accurately
                 clearFolderCaches()
                 resetCancellation()
 
-                // Always resolve live /SageSaveSync folder ID so a deleted/recreated folder is never stale
+                // 1. Resolve live /SageSaveSync root folder ID (root-level only, never creates subfolders)
                 val rootId = findOrCreateFolder(token, ROOT_FOLDER_NAME, null).also { id ->
                     prefs.edit().putString(KEY_ROOT_FOLDER_ID, id).apply()
                     _status.value = _status.value.copy(rootFolderId = id)
                 }
 
-                // 1. Try pulling .sagesavesync_manifest.json if it exists on FileJump (used for metadata hints)
+                // 2. List ONLY direct flat children of /SageSaveSync
+                val rootChildren = listChildrenOfFolder(token, rootId, useCache = false)
+                val liveRootFiles = rootChildren.filter { !it.isFolder }
+                val liveFilesById = liveRootFiles.associateBy { it.id }
+                val liveFilesByNameLower = liveRootFiles.associateBy { it.name.lowercase() }
+
+                // 3. Download & parse .sagesavesync_manifest.json if present in /SageSaveSync
                 var remoteManifest = FileJumpManifestState()
-                val manifestFileId = findFileByNameInFolder(token, rootId, MANIFEST_FILE_NAME)
+                val manifestEntry = liveFilesByNameLower[MANIFEST_FILE_NAME.lowercase()]
+                    ?: liveRootFiles.firstOrNull {
+                        stripNumberedSuffixIfDuplicate(it.name)?.equals(MANIFEST_FILE_NAME, ignoreCase = true) == true
+                    }
+                val manifestFileId = manifestEntry?.id ?: findFileByNameInFolder(token, rootId, MANIFEST_FILE_NAME)
 
                 if (!manifestFileId.isNullOrBlank()) {
                     prefs.edit().putString(KEY_MANIFEST_FILE_ID, manifestFileId).apply()
@@ -505,51 +521,87 @@ class FileJumpClient(
                     }
                 }
 
-                // Combine known metadata hints from local cache + remote manifest
-                val knownMetadataHints = mergeManifests(
-                    local = _manifestState.value,
-                    remote = remoteManifest
-                )
+                // 4. Reconcile remote & local pairs against live .zip files in /SageSaveSync
+                val localCached = _manifestState.value
+                val remotePairsById = remoteManifest.pairs.associateBy { it.id }
+                val localPairsById = localCached.pairs.associateBy { it.id }
+                val allPairIds = (remotePairsById.keys + localPairsById.keys).distinct()
 
-                // 2. Directly crawl the live FileJump folder and file tree inside /SageSaveSync!
-                val crawledManifest = crawlLiveSageSaveSyncTree(token, rootId, knownMetadataHints)
-
-                // 3. Keep all known SyncPairs (including newly added local folders not yet uploaded),
-                //    but use `crawledManifest.files` as the authoritative remote file list so any
-                //    unuploaded or missing files/subfolders on FileJump are never skipped!
-                val mergedPairs = (knownMetadataHints.pairs + crawledManifest.pairs)
-                    .groupBy { it.id }
-                    .map { (_, list) ->
-                        val newest = list.maxByOrNull { it.updatedEpochMs } ?: list.first()
-                        val maxFiles = list.maxOf { it.fileCount }
-                        val maxBytes = list.maxOf { it.totalBytes }
-                        newest.copy(fileCount = maxFiles, totalBytes = maxBytes)
+                val reconciledPairs = allPairIds.map { pid ->
+                    val remotePair = remotePairsById[pid]
+                    val localPair = localPairsById[pid]
+                    val chosen = when {
+                        remotePair != null && localPair == null -> remotePair
+                        localPair != null && remotePair == null -> localPair
+                        remotePair != null && localPair != null -> {
+                            when {
+                                remotePair.archiveVersion > localPair.archiveVersion -> remotePair
+                                localPair.archiveVersion > remotePair.archiveVersion -> localPair
+                                remotePair.updatedEpochMs >= localPair.updatedEpochMs -> remotePair
+                                else -> localPair
+                            }
+                        }
+                        else -> remotePair!!
                     }
-                    .sortedByDescending { it.updatedEpochMs }
 
-                val mergedDevices = (knownMetadataHints.devices + crawledManifest.devices)
+                    // Verify whether this pair's archive ZIP actually exists live in /SageSaveSync
+                    val verifiedEntry = chosen.archiveFileJumpId
+                        .takeIf { it.isNotBlank() }
+                        ?.let { liveFilesById[it] }
+                        ?: chosen.archiveFileName
+                            .takeIf { it.isNotBlank() }
+                            ?.let { liveFilesByNameLower[it.lowercase()] }
+
+                    if (verifiedEntry != null) {
+                        chosen.copy(
+                            archiveFileJumpId = verifiedEntry.id,
+                            archiveFileName = verifiedEntry.name,
+                            archiveZipSizeBytes = if (verifiedEntry.sizeBytes > 0L) verifiedEntry.sizeBytes else chosen.archiveZipSizeBytes,
+                            archiveVersion = chosen.archiveVersion.coerceAtLeast(1L)
+                        )
+                    } else if (chosen.archiveVersion > 0L || chosen.archiveFileJumpId.isNotBlank()) {
+                        // The ZIP was removed on FileJump (or never finished uploading) — clear stale pointer
+                        // so the next sync uploads a clean fresh ZIP instead of failing on a missing ID.
+                        chosen.copy(
+                            archiveFileJumpId = "",
+                            archiveVersion = 0L,
+                            archiveFingerprint = "",
+                            archiveZipSizeBytes = 0L
+                        )
+                    } else {
+                        chosen
+                    }
+                }.sortedByDescending { it.updatedEpochMs }
+
+                val mergedFiles = (localCached.files + remoteManifest.files)
+                    .groupBy { "${it.pairId}:${it.relativePath}".lowercase() }
+                    .map { (_, list) -> list.maxByOrNull { it.lastModifiedEpochMs } ?: list.first() }
+                    .sortedByDescending { it.lastModifiedEpochMs }
+
+                val mergedDevices = (localCached.devices + remoteManifest.devices)
                     .groupBy { it.id }
                     .map { (_, list) -> list.maxByOrNull { it.updatedEpochMs } ?: list.first() }
                     .sortedByDescending { it.updatedEpochMs }
 
                 val finalMerged = normalizeManifestState(
                     FileJumpManifestState(
-                        pairs = mergedPairs,
-                        files = crawledManifest.files,
+                        pairs = reconciledPairs,
+                        files = mergedFiles,
                         devices = mergedDevices
                     )
                 )
                 saveCachedManifest(finalMerged)
 
+                val zipCount = liveRootFiles.count { it.name.endsWith(".zip", ignoreCase = true) }
                 _status.value = _status.value.copy(
                     hasToken = true,
                     isConnected = true,
                     rootFolderId = rootId,
-                    statusText = "Connected • /SageSaveSync (${finalMerged.pairs.size} folder(s), ${finalMerged.files.size} remote item(s))"
+                    statusText = "Connected • /SageSaveSync (${finalMerged.pairs.size} folder(s), $zipCount ZIP archive(s))"
                 )
                 Result.success(finalMerged)
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to pull/crawl from FileJump: ${e.message}")
+                Log.w(TAG, "Failed to pull manifest from FileJump: ${e.message}")
                 Result.failure(e)
             }
         }
@@ -1617,6 +1669,304 @@ class FileJumpClient(
                     throw IOException("Cannot open local file for upload: $localUriOrPath")
                 }
             }
+        }
+    }
+
+    /**
+     * Resolves the flat `/SageSaveSync` root folder ID on FileJump without ever attempting
+     * nested subfolder creation.
+     */
+    suspend fun ensureRootSageSaveSyncFolder(): Result<String> = withContext(Dispatchers.IO) {
+        val token = getApiToken()
+        if (token.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No FileJump API token configured"))
+        }
+        try {
+            val cached = _status.value.rootFolderId?.takeIf { it.isNotBlank() }
+            val rootId = cached ?: findOrCreateFolder(token, ROOT_FOLDER_NAME, null).also { id ->
+                prefs.edit().putString(KEY_ROOT_FOLDER_ID, id).apply()
+                _status.value = _status.value.copy(
+                    hasToken = true,
+                    isConnected = true,
+                    rootFolderId = id
+                )
+            }
+            Result.success(rootId)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Streams a local `.zip` archive directly into the flat `/SageSaveSync` folder on FileJump
+     * (`POST /api/v1/files` with `folder_id = rootFolderId`) — ZERO subfolder creation API calls!
+     */
+    suspend fun uploadZipArchiveToRoot(
+        archiveFileName: String,
+        zipFile: File,
+        onProgressBytes: ((Long) -> Unit)? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val token = getApiToken()
+        if (token.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No FileJump API token configured"))
+        }
+        if (!zipFile.exists() || !zipFile.isFile || zipFile.length() <= 0L) {
+            return@withContext Result.failure(IOException("ZIP archive file is missing or empty: ${zipFile.name}"))
+        }
+
+        try {
+            val rootId = ensureRootSageSaveSyncFolder().getOrThrow()
+            val safeFileName = archiveFileName.replace("\"", "").replace("\r", "").replace("\n", "").ifBlank { "archive.zip" }
+            val zipSize = zipFile.length()
+            val mediaType = "application/zip".toMediaType()
+
+            // Remove any pre-existing exact-same-name collision before uploading
+            val sameNameCollisions = findAllFileIdsForNameOrNumbered(token, rootId, safeFileName)
+            if (sameNameCollisions.isNotEmpty()) {
+                deleteFileEntriesOnFileJump(token, sameNameCollisions, rootId)
+            }
+
+            val (httpCode, bodyStr) = postMultipartUploadWithAdaptiveModes(
+                token = token,
+                targetFolderId = rootId,
+                safeFileName = safeFileName,
+                requestBodyProvider = {
+                    onProgressBytes?.invoke(0L)
+                    createStreamingRequestBody(
+                        mediaType = mediaType,
+                        localUriOrPath = zipFile.absolutePath,
+                        exactContentLength = zipSize,
+                        fallbackBytes = ByteArray(0),
+                        onProgressBytes = onProgressBytes
+                    )
+                }
+            )
+
+            if (httpCode !in 200..299) {
+                return@withContext Result.failure(
+                    IllegalStateException("FileJump ZIP upload HTTP $httpCode for '$safeFileName': ${bodyStr.take(180)}")
+                )
+            }
+
+            var uploadedName = extractFileNameFromUploadJson(bodyStr).orEmpty()
+            var uploadedId = extractFileIdFromUploadJson(bodyStr)
+            if (uploadedId.isNullOrBlank()) {
+                folderChildrenCache.remove(rootId)
+                val refreshed = listChildrenOfFolder(token, rootId, useCache = false)
+                val match = refreshed.lastOrNull { !it.isFolder && it.name.equals(safeFileName, ignoreCase = true) }
+                    ?: refreshed.lastOrNull {
+                        !it.isFolder && stripNumberedSuffixIfDuplicate(it.name)?.equals(safeFileName, ignoreCase = true) == true
+                    }
+                if (match != null) {
+                    uploadedId = match.id
+                    uploadedName = match.name
+                } else {
+                    return@withContext Result.failure(
+                        IllegalStateException("FileJump ZIP upload HTTP $httpCode returned no file ID for '$safeFileName': ${bodyStr.take(160)}")
+                    )
+                }
+            }
+
+            if (uploadedName.isNotBlank() && !uploadedName.equals(safeFileName, ignoreCase = true)) {
+                renameFileEntryOnFileJump(token, uploadedId, safeFileName)
+            }
+
+            val cachedList = folderChildrenCache.getOrPut(rootId) { mutableListOf() }
+            synchronized(cachedList) {
+                cachedList.removeAll { !it.isFolder && (it.id == uploadedId || it.name.equals(safeFileName, ignoreCase = true)) }
+                cachedList.add(
+                    RemoteFileJumpEntry(
+                        id = uploadedId,
+                        name = safeFileName,
+                        isFolder = false,
+                        parentId = rootId,
+                        sizeBytes = zipSize,
+                        updatedEpochMs = System.currentTimeMillis(),
+                        mimeType = "application/zip"
+                    )
+                )
+            }
+
+            _status.value = _status.value.copy(
+                hasToken = true,
+                isConnected = true,
+                rootFolderId = rootId,
+                statusText = "Uploaded $safeFileName to /$ROOT_FOLDER_NAME"
+            )
+            Result.success(uploadedId)
+        } catch (e: Exception) {
+            Log.w(TAG, "FileJump uploadZipArchiveToRoot failed for $archiveFileName: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Deletes superseded `.zip` archives (and any `(1).zip` duplicates) for a synced folder inside
+     * `/SageSaveSync` so ONLY the single latest version (`keepFileJumpId`) remains on FileJump.
+     */
+    suspend fun cleanupOldArchivesForPair(
+        archiveBasePrefix: String,
+        keepFileJumpId: String,
+        previousFileJumpId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val token = getApiToken()
+        if (token.isBlank() || keepFileJumpId.isBlank()) return@withContext
+        try {
+            val rootId = ensureRootSageSaveSyncFolder().getOrNull() ?: return@withContext
+            val idsToDelete = mutableSetOf<String>()
+            if (!previousFileJumpId.isNullOrBlank() && previousFileJumpId != keepFileJumpId) {
+                idsToDelete.add(previousFileJumpId)
+            }
+            val rootEntries = listChildrenOfFolder(token, rootId, useCache = false)
+            val prefixLower = archiveBasePrefix.lowercase()
+            for (entry in rootEntries) {
+                if (entry.isFolder || entry.id == keepFileJumpId) continue
+                val nameLower = entry.name.lowercase()
+                if (nameLower.startsWith(prefixLower) && nameLower.endsWith(".zip")) {
+                    idsToDelete.add(entry.id)
+                }
+            }
+            if (idsToDelete.isNotEmpty()) {
+                deleteFileEntriesOnFileJump(token, idsToDelete, rootId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "cleanupOldArchivesForPair warning: ${e.message}")
+        }
+    }
+
+    /**
+     * Streams a `.zip` archive from `/SageSaveSync` on FileJump directly into `destinationFile`
+     * in app cache using a 64 KB buffer with live progress reporting and cancellation support.
+     */
+    suspend fun downloadZipArchiveToTempFile(
+        fileJumpId: String,
+        archiveFileName: String,
+        destinationFile: File,
+        onProgressBytes: ((Long) -> Unit)? = null
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val token = getApiToken()
+        if (token.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No FileJump API token configured"))
+        }
+
+        var resolvedId = fileJumpId.trim()
+        if (resolvedId.isBlank() && archiveFileName.isNotBlank()) {
+            val rootId = ensureRootSageSaveSyncFolder().getOrNull()
+            if (!rootId.isNullOrBlank()) {
+                resolvedId = findFileByNameInFolder(token, rootId, archiveFileName).orEmpty()
+            }
+        }
+        if (resolvedId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("No FileJump archive ID available for '$archiveFileName'"))
+        }
+
+        fun copyResponseStreamToFile(inputStream: java.io.InputStream): Long {
+            destinationFile.parentFile?.mkdirs()
+            val buffer = ByteArray(64 * 1024)
+            var totalRead = 0L
+            var lastReported = 0L
+            destinationFile.outputStream().use { out ->
+                while (true) {
+                    if (transferCancelRequested) {
+                        throw IOException("Download canceled by user")
+                    }
+                    val read = inputStream.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    totalRead += read
+                    if (onProgressBytes != null && (totalRead - lastReported >= 131_072L)) {
+                        lastReported = totalRead
+                        onProgressBytes(totalRead)
+                    }
+                }
+                out.flush()
+            }
+            onProgressBytes?.invoke(totalRead)
+            return totalRead
+        }
+
+        fun streamRedirectUrl(url: String): Result<File> {
+            executeWithRetry {
+                val reqBuilder = Request.Builder().url(url).get()
+                if (url.contains("filejump.com") || url.startsWith(baseUrl)) {
+                    reqBuilder.addHeader("Authorization", "Bearer $token")
+                }
+                reqBuilder.build()
+            }.use { resp ->
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("FileJump ZIP download stream HTTP ${resp.code}"))
+                }
+                val stream = resp.body?.byteStream()
+                    ?: return Result.failure(IllegalStateException("Empty ZIP download stream from FileJump"))
+                copyResponseStreamToFile(stream)
+                return Result.success(destinationFile)
+            }
+        }
+
+        try {
+            val downloadEndpoints = listOf(
+                "$baseUrl/files/$resolvedId/download",
+                "$baseUrl/file-entries/$resolvedId/download",
+                "$baseUrl/file-entries/download/$resolvedId"
+            )
+
+            for (endpoint in downloadEndpoints) {
+                executeWithRetry {
+                    Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Authorization", "Bearer $token")
+                        .get()
+                        .build()
+                }.use { resp ->
+                    if (resp.isSuccessful) {
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        val contentLength = resp.body?.contentLength() ?: -1L
+                        if (contentType.contains("application/json") && contentLength in 1..16384) {
+                            val jsonStr = resp.body?.string().orEmpty().trim()
+                            if (jsonStr.startsWith("{")) {
+                                val redirectUrl = extractDownloadUrlFromJson(jsonStr)
+                                if (!redirectUrl.isNullOrBlank()) {
+                                    return@withContext streamRedirectUrl(redirectUrl)
+                                }
+                            }
+                        }
+                        val stream = resp.body?.byteStream()
+                        if (stream != null) {
+                            copyResponseStreamToFile(stream)
+                            return@withContext Result.success(destinationFile)
+                        }
+                    }
+                }
+            }
+
+            // Fallback: fetch file details JSON to extract download_url
+            executeWithRetry {
+                Request.Builder()
+                    .url("$baseUrl/files/$resolvedId")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("Accept", "application/json")
+                    .get()
+                    .build()
+            }.use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(
+                        IllegalStateException("FileJump ZIP download HTTP ${resp.code}")
+                    )
+                }
+                val downloadUrl = extractDownloadUrlFromJson(bodyStr)
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("FileJump archive #$resolvedId had no downloadable stream")
+                    )
+                streamRedirectUrl(downloadUrl)
+            }
+        } catch (e: Exception) {
+            try {
+                if (destinationFile.exists()) destinationFile.delete()
+            } catch (_: Exception) {
+            }
+            Log.w(TAG, "FileJump downloadZipArchiveToTempFile failed for #$resolvedId: ${e.message}")
+            Result.failure(e)
         }
     }
 
@@ -3540,6 +3890,12 @@ class FileJumpClient(
                     put("lastSyncStatus", p.lastSyncStatus)
                     put("lastSyncedDeviceName", p.lastSyncedDeviceName)
                     put("updatedEpochMs", p.updatedEpochMs)
+                    put("archiveFileName", p.archiveFileName)
+                    put("archiveFileJumpId", p.archiveFileJumpId)
+                    put("archiveVersion", p.archiveVersion)
+                    put("archiveFingerprint", p.archiveFingerprint)
+                    put("archiveZipSizeBytes", p.archiveZipSizeBytes)
+                    put("archiveUpdatedEpochMs", p.archiveUpdatedEpochMs)
                 }
             )
         }
@@ -3607,7 +3963,13 @@ class FileJumpClient(
                         totalBytes = obj.optLong("totalBytes", 0L),
                         lastSyncStatus = obj.optString("lastSyncStatus", "IDLE"),
                         lastSyncedDeviceName = obj.optString("lastSyncedDeviceName", ""),
-                        updatedEpochMs = obj.optLong("updatedEpochMs", System.currentTimeMillis())
+                        updatedEpochMs = obj.optLong("updatedEpochMs", System.currentTimeMillis()),
+                        archiveFileName = obj.optString("archiveFileName", ""),
+                        archiveFileJumpId = obj.optString("archiveFileJumpId", ""),
+                        archiveVersion = obj.optLong("archiveVersion", 0L),
+                        archiveFingerprint = obj.optString("archiveFingerprint", ""),
+                        archiveZipSizeBytes = obj.optLong("archiveZipSizeBytes", 0L),
+                        archiveUpdatedEpochMs = obj.optLong("archiveUpdatedEpochMs", 0L)
                     )
                 )
             }

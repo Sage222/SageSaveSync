@@ -316,8 +316,10 @@ fun SyncPairsDashboardTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val stagePrefix = transferProgress.stageLabel.takeIf { it.isNotBlank() }
+                                    val pairTitle = transferProgress.currentPairName.ifBlank { "Syncing /SageSaveSync" }
                                     Text(
-                                        text = transferProgress.currentPairName.ifBlank { "Syncing /SageSaveSync" },
+                                        text = if (stagePrefix != null) "$stagePrefix • $pairTitle" else pairTitle,
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -481,7 +483,7 @@ fun SyncPairsDashboardTab(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Everything inside your FileJump 'SageSaveSync' folder is mirrored 1:1 with Internal Storage (/storage/emulated/0/...).\n\n• On your 1st device: Tap 'Select Folder to Sync' to upload a folder (e.g. DOS Games or Android/data/com.game).\n• On your 2nd device: Enter your FileJump API Key in Settings and tap 'Sync All Folders' above—it will automatically discover and download every folder from FileJump!",
+                                    text = "Each folder is fast-zipped locally (preserving all subfolders) and stored as a single versioned .zip inside your FileJump '/SageSaveSync' folder, then auto-extracted to the exact same Internal Storage path (/storage/emulated/0/...) on your other devices.\n\n• On your 1st device: Tap 'Select Folder to Sync' to add a folder.\n• On your 2nd device: Enter your FileJump API Key in Settings and tap 'Sync All Folders' above to download and auto-extract!",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -629,8 +631,18 @@ private fun SyncPairCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        val archiveSummary = if (pair.archiveVersion > 0L) {
+                            val zipSizeText = if (pair.archiveZipSizeBytes > 0L) {
+                                " (${SyncViewModel.formatBytes(pair.archiveZipSizeBytes)} ZIP)"
+                            } else {
+                                ""
+                            }
+                            "FileJump: /SageSaveSync • v${pair.archiveVersion}$zipSizeText • ${if (existsLocally) "Present on Disk" else "Will Auto-Extract"}"
+                        } else {
+                            "FileJump: /SageSaveSync (ZIP Pending) • ${if (existsLocally) "Present on Disk" else "Will Create on Sync"}"
+                        }
                         Text(
-                            text = "FileJump: /SageSaveSync/${pair.name} • ${if (existsLocally) "Folder Present on Disk" else "Will Create on Sync"}",
+                            text = archiveSummary,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (existsLocally) EmeraldSync else AmberConflict
                         )
@@ -677,6 +689,31 @@ private fun SyncPairCard(
                     ),
                     modifier = Modifier.testTag("policy_chip_${pair.id}")
                 )
+
+                if (pair.archiveVersion > 0L) {
+                    AssistChip(
+                        onClick = onInspectFiles,
+                        label = {
+                            Text(
+                                text = "v${pair.archiveVersion} ZIP",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Verified,
+                                contentDescription = null,
+                                tint = EmeraldSync,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            labelColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        modifier = Modifier.testTag("version_chip_${pair.id}")
+                    )
+                }
 
                 AssistChip(
                     onClick = onInspectFiles,

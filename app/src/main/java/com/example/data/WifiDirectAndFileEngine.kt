@@ -71,7 +71,7 @@ data class WifiDirectState(
 
 class WifiDirectAndFileEngine(private val context: Context) {
 
-    private val appContext = context.applicationContext
+    internal val appContext: Context = context.applicationContext
     private val wifiP2pManager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var wifiP2pChannel: WifiP2pManager.Channel? = null

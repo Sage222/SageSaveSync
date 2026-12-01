@@ -59,7 +59,13 @@ data class SyncPair(
     val totalBytes: Long = 0L,
     val lastSyncStatus: String = "IDLE",
     val lastSyncedDeviceName: String = "",
-    val updatedEpochMs: Long = System.currentTimeMillis()
+    val updatedEpochMs: Long = System.currentTimeMillis(),
+    val archiveFileName: String = "",
+    val archiveFileJumpId: String = "",
+    val archiveVersion: Long = 0L,
+    val archiveFingerprint: String = "",
+    val archiveZipSizeBytes: Long = 0L,
+    val archiveUpdatedEpochMs: Long = 0L
 )
 
 data class CloudSyncFile(

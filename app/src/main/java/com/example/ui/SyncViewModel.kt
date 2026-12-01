@@ -1,21 +1,6 @@
 package com.example.ui
 
 import android.os.Build
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CloudSyncFile
@@ -23,6 +8,7 @@ import com.example.data.CloudSyncLog
 import com.example.data.ConflictPolicy
 import com.example.data.FileJumpClient
 import com.example.data.FileJumpStatus
+import com.example.data.LocalSyncBaseline
 import com.example.data.LocalSyncDao
 import com.example.data.LocalSyncLogEntity
 import com.example.data.LocalWatchedFileEntity
@@ -35,6 +21,21 @@ import com.example.data.UiState
 import com.example.data.WifiDirectAndFileEngine
 import com.example.data.WifiDirectPeerUi
 import com.example.data.WifiDirectState
+import com.example.data.ZipArchiveEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -42,6 +43,7 @@ import java.util.Locale
 
 data class ActiveTransferProgress(
     val isSyncing: Boolean = false,
+    val stageLabel: String = "",
     val currentPairName: String = "",
     val currentFileName: String = "",
     val processedFiles: Int = 0,
@@ -62,7 +64,8 @@ data class ActiveTransferProgress(
 class SyncViewModel(
     private val localDao: LocalSyncDao,
     val fileEngine: WifiDirectAndFileEngine,
-    val fileJumpClient: FileJumpClient
+    val fileJumpClient: FileJumpClient,
+    val zipEngine: ZipArchiveEngine = ZipArchiveEngine(fileEngine.appContext, fileEngine)
 ) : ViewModel() {
 
     val currentDeviceId: String = fileEngine.currentDeviceId
@@ -90,7 +93,6 @@ class SyncViewModel(
     val logSearchQuery: StateFlow<String> = _logSearchQuery.asStateFlow()
 
     private val syncMutex = Mutex()
-    private val lastMaterializedHashPerFile = mutableMapOf<String, String>()
     private var activeSyncJob: Job? = null
 
     @Volatile
@@ -187,6 +189,7 @@ class SyncViewModel(
 
     init {
         fileEngine.initializeWifiDirect()
+        zipEngine.sweepStaleTempZips()
     }
 
     fun refreshPermissionState() {
@@ -195,24 +198,6 @@ class SyncViewModel(
         _hasAllFilesAccess.value = granted
         if (granted && !wasGranted) {
             _bannerNotice.value = "All Files Access granted. Tap 'Sync All Folders' whenever you are ready to sync."
-        }
-    }
-
-    private suspend fun registerLocalDeviceInManifest(syncedCount: Long) {
-        val now = System.currentTimeMillis()
-        val thisDevice = SyncDevice(
-            id = currentDeviceId,
-            deviceName = currentDeviceName,
-            deviceModel = Build.MODEL,
-            transportMode = "FILEJUMP_AND_P2P",
-            ipAddress = fileEngine.resolveLocalIpv4Address(),
-            online = true,
-            syncedFilesCount = syncedCount,
-            updatedEpochMs = now
-        )
-        fileJumpClient.updateAndPushManifest { state ->
-            val others = state.devices.filterNot { it.id == currentDeviceId }
-            state.copy(devices = others + thisDevice)
         }
     }
 
@@ -237,7 +222,7 @@ class SyncViewModel(
                     transport = "CLOUD",
                     action = "FILEJUMP_CONNECTED",
                     fileName = "/${FileJumpClient.ROOT_FOLDER_NAME}",
-                    details = "Connected to FileJump REST API v1 and verified root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId). Ready for manual sync.",
+                    details = "Connected to FileJump REST API v1 and verified flat root folder '/${FileJumpClient.ROOT_FOLDER_NAME}' (Folder ID #$rootId). Ready for manual ZIP sync.",
                     bytesTransferred = 0L
                 )
                 _bannerNotice.value = "Connected to FileJump (/SageSaveSync #$rootId). Tap 'Sync All Folders' whenever you are ready to sync."
@@ -283,8 +268,6 @@ class SyncViewModel(
         includeSubfolders: Boolean
     ) {
         viewModelScope.launch {
-            // Always normalize to the exact relative path from Internal Storage root (/storage/emulated/0/)
-            // e.g. "DOS Games" or "Android/data/com.something.something"
             val relativeRootPath = fileEngine.extractRelativeStoragePath(
                 if (localUriOrPath.isNotBlank()) localUriOrPath else name
             )
@@ -306,7 +289,7 @@ class SyncViewModel(
                 name = relativeRootPath,
                 localUri = canonicalPath,
                 targetType = targetType.name,
-                conflictPolicy = ConflictPolicy.KEEP_MOST_RECENT.name,
+                conflictPolicy = conflictPolicy.name,
                 syncDirection = syncDirection.name,
                 autoSync = false,
                 includeSubfolders = includeSubfolders,
@@ -329,10 +312,10 @@ class SyncViewModel(
                 transport = if (targetType == SyncTargetType.WIFI_DIRECT) "WIFI_DIRECT" else "CLOUD",
                 action = "FOLDER_PAIR_ADDED",
                 fileName = canonicalPath,
-                details = "Configured 1:1 mirror between Internal Storage '$canonicalPath' and FileJump '/SageSaveSync/$relativeRootPath' (${scanned.size} local items, ${formatBytes(totalBytes)}). Ready for manual sync.",
+                details = "Configured versioned ZIP sync between '$canonicalPath' and FileJump '/SageSaveSync' (${scanned.size} local items, ${formatBytes(totalBytes)}). Ready for manual sync.",
                 bytesTransferred = 0L
             )
-            _bannerNotice.value = "Added '$canonicalPath' ↔ FileJump '/SageSaveSync/$relativeRootPath'. Tap 'Sync Now' when you are ready to sync."
+            _bannerNotice.value = "Added '$canonicalPath' ↔ FileJump '/SageSaveSync' (ZIP sync). Tap 'Sync Now' when ready."
         }
     }
 
@@ -394,6 +377,7 @@ class SyncViewModel(
                 )
             }
             localDao.deleteFilesForPair(pair.id)
+            zipEngine.clearLocalBaseline(pair.id)
             recordAuditLog(
                 pairId = pair.id,
                 pairName = pair.name,
@@ -409,17 +393,18 @@ class SyncViewModel(
     }
 
     /**
-     * Safely cancels an active synchronization transfer immediately, aborting any in-flight HTTP
-     * stream and committing the manifest checkpoint for all files completed so far.
+     * Safely cancels an active synchronization transfer immediately, aborting any in-flight ZIP
+     * stream or HTTP transfer and cleaning up temporary cache archives without altering cloud state.
      */
     fun cancelActiveSync() {
         cancelRequested = true
         fileJumpClient.cancelActiveTransferCall()
         activeSyncJob?.cancel()
         _transferProgress.value = _transferProgress.value.copy(
-            statusMessage = "Canceling sync & saving manifest checkpoint..."
+            stageLabel = "Canceling",
+            statusMessage = "Canceling sync & cleaning up temporary ZIP..."
         )
-        _bannerNotice.value = "Canceling active sync and saving checkpoint..."
+        _bannerNotice.value = "Canceling active sync..."
     }
 
     fun syncAllPairsNow() {
@@ -431,11 +416,12 @@ class SyncViewModel(
                 if (fileJumpClient.getApiToken().isNotBlank()) {
                     _transferProgress.value = ActiveTransferProgress(
                         isSyncing = true,
+                        stageLabel = "Scanning",
                         currentPairName = "FileJump /SageSaveSync",
-                        currentFileName = "Scanning /SageSaveSync on FileJump...",
+                        currentFileName = "Checking manifest & latest ZIP archives...",
                         processedFiles = 0,
                         totalFiles = 1,
-                        statusMessage = "Discovering folders & files in FileJump /SageSaveSync..."
+                        statusMessage = "Checking FileJump /SageSaveSync manifest & ZIP archives..."
                     )
                     val pullRes = fileJumpClient.pullManifestFromFileJump()
                     if (pullRes.isFailure) {
@@ -447,7 +433,7 @@ class SyncViewModel(
                             transport = "CLOUD",
                             action = "FILEJUMP_SCAN_FAILED",
                             fileName = "/SageSaveSync",
-                            details = "Failed to scan FileJump /SageSaveSync before sync: $errMsg",
+                            details = "Failed to check FileJump /SageSaveSync before sync: $errMsg",
                             bytesTransferred = 0L
                         )
                         _transferProgress.value = ActiveTransferProgress(
@@ -464,7 +450,7 @@ class SyncViewModel(
                     _bannerNotice.value = if (fileJumpClient.getApiToken().isBlank()) {
                         "Enter your FileJump API Token in Settings, or tap 'Add Folder' to select a folder."
                     } else {
-                        "No folders found in FileJump '/SageSaveSync' yet. Tap 'Add Folder' on your source device to upload a folder."
+                        "No synced folders found in FileJump '/SageSaveSync' yet. Tap 'Add Folder' on your source device first."
                     }
                     return@launch
                 }
@@ -475,7 +461,8 @@ class SyncViewModel(
             } catch (_: CancellationException) {
                 _transferProgress.value = _transferProgress.value.copy(
                     isSyncing = false,
-                    statusMessage = "Sync canceled • Checkpoint saved"
+                    stageLabel = "",
+                    statusMessage = "Sync canceled"
                 )
             }
         }
@@ -490,11 +477,12 @@ class SyncViewModel(
                 if (fileJumpClient.getApiToken().isNotBlank()) {
                     _transferProgress.value = ActiveTransferProgress(
                         isSyncing = true,
+                        stageLabel = "Scanning",
                         currentPairName = pair.name,
-                        currentFileName = "Checking FileJump /SageSaveSync/${pair.name}...",
+                        currentFileName = "Checking FileJump /SageSaveSync for '${pair.name}'...",
                         processedFiles = 0,
                         totalFiles = 1,
-                        statusMessage = "Checking FileJump /SageSaveSync/${pair.name}..."
+                        statusMessage = "Checking FileJump /SageSaveSync manifest for '${pair.name}'..."
                     )
                     val pullRes = fileJumpClient.pullManifestFromFileJump()
                     if (pullRes.isFailure) {
@@ -505,8 +493,8 @@ class SyncViewModel(
                             level = "ERROR",
                             transport = "CLOUD",
                             action = "FILEJUMP_SCAN_FAILED",
-                            fileName = "/SageSaveSync/${pair.name}",
-                            details = "Failed to scan FileJump /SageSaveSync before syncing '${pair.name}': $errMsg",
+                            fileName = "/SageSaveSync",
+                            details = "Failed to check FileJump /SageSaveSync before syncing '${pair.name}': $errMsg",
                             bytesTransferred = 0L
                         )
                         _transferProgress.value = ActiveTransferProgress(
@@ -524,23 +512,52 @@ class SyncViewModel(
             } catch (_: CancellationException) {
                 _transferProgress.value = _transferProgress.value.copy(
                     isSyncing = false,
-                    statusMessage = "Sync canceled • Checkpoint saved"
+                    stageLabel = "",
+                    statusMessage = "Sync canceled"
                 )
             }
         }
     }
 
+    private enum class ZipSyncDecision {
+        SKIP_UP_TO_DATE,
+        ZIP_AND_UPLOAD,
+        DOWNLOAD_AND_EXTRACT,
+        EMPTY_BOTH
+    }
+
     /**
-     * Core Multi-Device Synchronization & "Keep Most Recent File" Engine using FileJump Cloud Storage
-     * (`/SageSaveSync/<PairName>`) and Exact Canonical Path Materialization (`/storage/emulated/0/...`).
+     * Core Multi-Device Versioned ZIP-Bundle Synchronization Engine over flat FileJump `/SageSaveSync`:
+     *
+     * 1. Scans local folder & computes a deterministic content-based folder fingerprint.
+     * 2. Compares against cloud `.sagesavesync_manifest.json` (`archiveVersion`, `archiveFingerprint`,
+     *    `archiveFileJumpId`, `archiveUpdatedEpochMs`) and this device's persisted `LocalSyncBaseline`.
+     * 3. Either skips (0 MB), zips locally with fast compression (`BEST_SPEED`) and uploads a single
+     *    versioned `.zip` directly into `/SageSaveSync` (deleting superseded ZIPs after manifest commit),
+     *    or downloads the latest `.zip` and merge-extracts directly to `/storage/emulated/0/<RelativePath>`
+     *    while keeping extra local files untouched.
+     *
+     * Performs ZERO FileJump subfolder creation or move API calls.
      */
     private suspend fun executeSyncForPair(pair: SyncPair) = syncMutex.withLock {
-        val canonicalPath = fileEngine.resolveToCanonicalStoragePath(pair.localUri)
-        val policy = ConflictPolicy.fromRaw(pair.conflictPolicy)
-        val direction = SyncDirection.fromRaw(pair.syncDirection)
-        val transportLabel = if (pair.targetType == SyncTargetType.WIFI_DIRECT.name) "WIFI_DIRECT" else "CLOUD"
+        val latestManifestPair = fileJumpClient.manifestState.value.pairs.firstOrNull { it.id == pair.id }
+        val effectivePair = if (latestManifestPair != null) {
+            latestManifestPair.copy(
+                localUri = pair.localUri.ifBlank { latestManifestPair.localUri },
+                conflictPolicy = pair.conflictPolicy.ifBlank { latestManifestPair.conflictPolicy },
+                syncDirection = pair.syncDirection.ifBlank { latestManifestPair.syncDirection },
+                includeSubfolders = pair.includeSubfolders
+            )
+        } else {
+            pair
+        }
+
+        val canonicalPath = fileEngine.resolveToCanonicalStoragePath(effectivePair.localUri)
+        val policy = ConflictPolicy.fromRaw(effectivePair.conflictPolicy)
+        val direction = SyncDirection.fromRaw(effectivePair.syncDirection)
+        val transportLabel = if (effectivePair.targetType == SyncTargetType.WIFI_DIRECT.name) "WIFI_DIRECT" else "CLOUD"
         val isFileJumpActive = fileJumpClient.getApiToken().isNotBlank()
-        val backendName = "FileJump (/SageSaveSync/${pair.name})"
+        val backendName = "FileJump (/SageSaveSync)"
 
         val rootDir = File(canonicalPath)
         if (!rootDir.exists()) {
@@ -550,671 +567,651 @@ class SyncViewModel(
             }
         }
 
-        if (!isFileJumpActive && pair.targetType != SyncTargetType.WIFI_DIRECT.name) {
-            _bannerNotice.value = "Please enter your FileJump API Token in Settings (gear icon) to sync '${pair.name}' with /SageSaveSync."
+        if (!isFileJumpActive && effectivePair.targetType != SyncTargetType.WIFI_DIRECT.name) {
+            _bannerNotice.value = "Please enter your FileJump API Token in Settings (gear icon) to sync '${effectivePair.name}'."
             _transferProgress.value = ActiveTransferProgress(
                 isSyncing = false,
-                currentPairName = pair.name,
+                stageLabel = "",
+                currentPairName = effectivePair.name,
                 statusMessage = "Set your FileJump API Token in Settings first"
             )
             return@withLock
         }
 
         if (isFileJumpActive) {
-            val ensureRootRes = fileJumpClient.ensureFolderHierarchy(pair.name, "")
+            val ensureRootRes = fileJumpClient.ensureRootSageSaveSyncFolder()
             if (ensureRootRes.isFailure) {
                 val errMsg = ensureRootRes.exceptionOrNull()?.localizedMessage
-                    ?: "Could not create /SageSaveSync/${pair.name} on FileJump"
+                    ?: "Could not access /SageSaveSync on FileJump"
                 recordAuditLog(
-                    pairId = pair.id,
-                    pairName = pair.name,
+                    pairId = effectivePair.id,
+                    pairName = effectivePair.name,
                     level = "ERROR",
                     transport = transportLabel,
-                    action = "FOLDER_CREATE_FAILED",
-                    fileName = pair.name,
-                    details = "Failed to verify/create '$backendName': $errMsg",
+                    action = "ROOT_FOLDER_FAILED",
+                    fileName = "/SageSaveSync",
+                    details = "Failed to access '$backendName': $errMsg",
                     bytesTransferred = 0L
                 )
                 _transferProgress.value = ActiveTransferProgress(
                     isSyncing = false,
-                    currentPairName = pair.name,
-                    statusMessage = "Folder setup failed: $errMsg"
+                    stageLabel = "",
+                    currentPairName = effectivePair.name,
+                    statusMessage = "FileJump access failed: $errMsg"
                 )
                 _bannerNotice.value = "Cannot access $backendName: $errMsg"
                 return@withLock
             }
         }
 
+        // Stage 1: Scanning & Fingerprinting
         _transferProgress.value = ActiveTransferProgress(
             isSyncing = true,
-            currentPairName = pair.name,
-            currentFileName = "Scanning $canonicalPath & $backendName...",
+            stageLabel = "Scanning",
+            currentPairName = effectivePair.name,
+            currentFileName = "Scanning $canonicalPath & checking version...",
             processedFiles = 0,
             totalFiles = 1,
             transferredBytes = 0L,
-            totalBytes = pair.totalBytes.coerceAtLeast(0L),
-            statusMessage = "Scanning '${pair.name}' and $backendName..."
+            totalBytes = effectivePair.totalBytes.coerceAtLeast(0L),
+            statusMessage = "Scanning '${effectivePair.name}' and verifying latest ZIP version..."
         )
 
-        // Collapse any local numbered duplicate files (e.g. "test (1).txt" next to "test.txt") keeping the latest version
-        collapseLocalNumberedDuplicateFiles(rootDir, pair.includeSubfolders)
+        collapseLocalNumberedDuplicateFiles(rootDir, effectivePair.includeSubfolders)
+        val localScanned = fileEngine.scanSyncTarget(canonicalPath, effectivePair.includeSubfolders)
+        val localSnapshot = zipEngine.computeFolderSnapshot(localScanned)
+        val localBaseline = zipEngine.loadLocalBaseline(effectivePair.id)
 
-        val localScanned = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
-        val existingCloudFiles = fileJumpClient.manifestState.value.files
-            .filter { it.pairId == pair.id }
-        val previousWatchedMap = localDao.getFilesForPair(pair.id)
-            .associateBy { it.relativePath.lowercase() }
+        val cloudVersion = effectivePair.archiveVersion
+        val cloudFileJumpId = effectivePair.archiveFileJumpId.trim()
+        val cloudFingerprint = effectivePair.archiveFingerprint.trim()
+        val cloudUpdatedMs = effectivePair.archiveUpdatedEpochMs
+        val hasCloudArchive = cloudVersion > 0L && cloudFileJumpId.isNotBlank()
 
-        // Index by lowercase relativePath so case differences in DOS/Windows files match cleanly
-        val localMap = localScanned.associateBy { it.relativePath.lowercase() }
-        val remoteMap = existingCloudFiles.associateBy { it.relativePath.lowercase() }
-        val allPathKeys = (localMap.keys + remoteMap.keys).sortedWith(
-            compareBy<String> { it.count { ch -> ch == '/' } }.thenBy { it }
-        )
+        val localMatchesCloud = hasCloudArchive &&
+            !localSnapshot.isEmpty &&
+            cloudFingerprint.isNotBlank() &&
+            localSnapshot.fingerprint == cloudFingerprint
 
-        val totalBytesToSync = allPathKeys.sumOf { key ->
-            maxOf(localMap[key]?.sizeBytes ?: 0L, remoteMap[key]?.sizeBytes ?: 0L)
-        }
+        val localUnchangedSinceBaseline = localBaseline.lastSyncedVersion > 0L &&
+            localBaseline.lastSyncedLocalFingerprint.isNotBlank() &&
+            localSnapshot.fingerprint == localBaseline.lastSyncedLocalFingerprint
 
-        var processed = 0
-        var uploadedCount = 0
-        var downloadedCount = 0
-        var conflictWinsCount = 0
-        var unchangedCount = 0
-        var failedCount = 0
-        var consecutiveFailures = 0
-        var firstErrorMessage: String? = null
-        var abortedDueToRepeatedErrors = false
-        var bytesMoved = 0L
-        var cumulativeBytesProcessed = 0L
-        var dirtySinceLastCloudCheckpoint = 0
+        val cloudUnchangedSinceBaseline = hasCloudArchive &&
+            localBaseline.lastSyncedVersion > 0L &&
+            cloudVersion == localBaseline.lastSyncedVersion &&
+            (cloudFingerprint.isBlank() ||
+                localBaseline.lastSyncedCloudFingerprint.isBlank() ||
+                cloudFingerprint == localBaseline.lastSyncedCloudFingerprint)
 
-        val updatedFilesForPair = remoteMap.toMutableMap()
+        var isConflictResolution = false
+        var backupConflictingLocalFiles = false
 
-        fun saveLocalCheckpoint() {
-            val nowMs = System.currentTimeMillis()
-            val checkpointPair = pair.copy(
-                fileCount = maxOf(localScanned.size.toLong(), updatedFilesForPair.size.toLong()),
-                totalBytes = maxOf(totalBytesToSync, updatedFilesForPair.values.sumOf { it.sizeBytes }),
-                lastSyncStatus = "SYNCING ($processed/${allPathKeys.size})",
-                lastSyncedDeviceName = currentDeviceName,
-                updatedEpochMs = nowMs
-            )
-            fileJumpClient.updateLocalCachedManifestOnly { state ->
-                val otherPairs = state.pairs.filterNot { it.id == pair.id }
-                val otherFiles = state.files.filterNot { it.pairId == pair.id }
-                state.copy(
-                    pairs = otherPairs + checkpointPair,
-                    files = otherFiles + updatedFilesForPair.values
-                )
+        val decision: ZipSyncDecision = when {
+            localMatchesCloud -> ZipSyncDecision.SKIP_UP_TO_DATE
+            localUnchangedSinceBaseline && cloudUnchangedSinceBaseline && !localSnapshot.isEmpty -> ZipSyncDecision.SKIP_UP_TO_DATE
+            localSnapshot.isEmpty && !hasCloudArchive -> ZipSyncDecision.EMPTY_BOTH
+            localSnapshot.isEmpty && hasCloudArchive -> {
+                if (direction == SyncDirection.UPLOAD_ONLY) ZipSyncDecision.EMPTY_BOTH
+                else ZipSyncDecision.DOWNLOAD_AND_EXTRACT
             }
-        }
-
-        suspend fun maybePushCloudCheckpoint(force: Boolean = false) {
-            if (!isFileJumpActive) return
-            if (force || dirtySinceLastCloudCheckpoint >= 10) {
-                dirtySinceLastCloudCheckpoint = 0
-                val nowMs = System.currentTimeMillis()
-                val checkpointPair = pair.copy(
-                    fileCount = maxOf(localScanned.size.toLong(), updatedFilesForPair.size.toLong()),
-                    totalBytes = maxOf(totalBytesToSync, updatedFilesForPair.values.sumOf { it.sizeBytes }),
-                    lastSyncStatus = "SYNCING_CHECKPOINT ($processed/${allPathKeys.size})",
-                    lastSyncedDeviceName = currentDeviceName,
-                    updatedEpochMs = nowMs
-                )
-                fileJumpClient.updateAndPushManifest { state ->
-                    val otherPairs = state.pairs.filterNot { it.id == pair.id }
-                    val otherFiles = state.files.filterNot { it.pairId == pair.id }
-                    state.copy(
-                        pairs = otherPairs + checkpointPair,
-                        files = otherFiles + updatedFilesForPair.values
-                    )
+            !hasCloudArchive -> {
+                if (direction == SyncDirection.DOWNLOAD_ONLY) ZipSyncDecision.EMPTY_BOTH
+                else ZipSyncDecision.ZIP_AND_UPLOAD
+            }
+            // Cloud has advanced AND this device did NOT edit anything locally -> clean fast-forward download!
+            cloudVersion > localBaseline.lastSyncedVersion && localUnchangedSinceBaseline -> {
+                if (direction == SyncDirection.UPLOAD_ONLY) ZipSyncDecision.SKIP_UP_TO_DATE
+                else ZipSyncDecision.DOWNLOAD_AND_EXTRACT
+            }
+            // Local changed AND cloud did NOT advance -> clean upload!
+            !localUnchangedSinceBaseline && cloudUnchangedSinceBaseline -> {
+                if (direction == SyncDirection.DOWNLOAD_ONLY) ZipSyncDecision.SKIP_UP_TO_DATE
+                else ZipSyncDecision.ZIP_AND_UPLOAD
+            }
+            // Both sides diverged (or first sync on a device that already had local files while cloud also has a ZIP)
+            else -> {
+                when (direction) {
+                    SyncDirection.UPLOAD_ONLY -> ZipSyncDecision.ZIP_AND_UPLOAD
+                    SyncDirection.DOWNLOAD_ONLY -> ZipSyncDecision.DOWNLOAD_AND_EXTRACT
+                    SyncDirection.TWO_WAY -> {
+                        isConflictResolution = true
+                        when (policy) {
+                            ConflictPolicy.SOURCE_WINS -> ZipSyncDecision.ZIP_AND_UPLOAD
+                            ConflictPolicy.KEEP_BOTH -> {
+                                backupConflictingLocalFiles = true
+                                ZipSyncDecision.DOWNLOAD_AND_EXTRACT
+                            }
+                            ConflictPolicy.KEEP_MOST_RECENT -> {
+                                // Prefer cloud on tie/first-device merge unless local files are strictly newer (>2s)
+                                val localStrictlyNewer = localSnapshot.newestModifiedEpochMs > (cloudUpdatedMs + 2_000L)
+                                if (localStrictlyNewer) {
+                                    ZipSyncDecision.ZIP_AND_UPLOAD
+                                } else {
+                                    ZipSyncDecision.DOWNLOAD_AND_EXTRACT
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        fun updateLiveByteProgress(displayFile: String, currentItemIndex: Int, activeFileBytesSoFar: Long) {
-            val currentTotalTransferred = (cumulativeBytesProcessed + activeFileBytesSoFar)
-                .coerceIn(0L, totalBytesToSync.coerceAtLeast(1L))
-            val pct = if (totalBytesToSync > 0L) {
-                ((currentTotalTransferred * 100L) / totalBytesToSync).toInt().coerceIn(0, 100)
-            } else if (allPathKeys.isNotEmpty()) {
-                ((currentItemIndex * 100) / allPathKeys.size).coerceIn(0, 100)
-            } else {
-                100
-            }
-            _transferProgress.value = _transferProgress.value.copy(
-                currentFileName = displayFile,
-                processedFiles = currentItemIndex,
-                totalFiles = allPathKeys.size.coerceAtLeast(1),
-                transferredBytes = currentTotalTransferred,
-                totalBytes = totalBytesToSync,
-                conflictsResolvedKeepRecent = conflictWinsCount,
-                statusMessage = "Syncing $displayFile ($currentItemIndex/${allPathKeys.size}) • ${formatBytes(currentTotalTransferred)} / ${formatBytes(totalBytesToSync)} ($pct%)"
-            )
-        }
-
+        var tempZipFile: File? = null
         try {
-            for (pathKey in allPathKeys) {
-                if (cancelRequested) break
-                if (consecutiveFailures >= 5 && uploadedCount == 0 && downloadedCount == 0) {
-                    abortedDueToRepeatedErrors = true
-                    break
+            when (decision) {
+                ZipSyncDecision.EMPTY_BOTH -> {
+                    val msg = "Folder '${effectivePair.name}' is empty locally and has no archive in /SageSaveSync yet."
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = false,
+                        stageLabel = "",
+                        currentPairName = effectivePair.name,
+                        statusMessage = msg
+                    )
+                    _bannerNotice.value = msg
                 }
 
-                processed++
-                val localFile = localMap[pathKey]
-                val remoteFile = remoteMap[pathKey]
-                val displayFile = localFile?.fileName ?: remoteFile?.fileName ?: pathKey
-                val itemTargetBytes = maxOf(localFile?.sizeBytes ?: 0L, remoteFile?.sizeBytes ?: 0L)
+                ZipSyncDecision.SKIP_UP_TO_DATE -> {
+                    val now = System.currentTimeMillis()
+                    zipEngine.saveLocalBaseline(
+                        LocalSyncBaseline(
+                            pairId = effectivePair.id,
+                            lastSyncedVersion = cloudVersion,
+                            lastSyncedLocalFingerprint = localSnapshot.fingerprint,
+                            lastSyncedCloudFingerprint = cloudFingerprint,
+                            lastSyncedEpochMs = now
+                        )
+                    )
+                    val refreshedPair = effectivePair.copy(
+                        fileCount = localSnapshot.totalItemCount,
+                        totalBytes = localSnapshot.totalBytes,
+                        lastSyncStatus = "UP_TO_DATE (v$cloudVersion)",
+                        lastSyncedDeviceName = effectivePair.lastSyncedDeviceName.ifBlank { currentDeviceName },
+                        updatedEpochMs = now
+                    )
+                    fileJumpClient.updateLocalCachedManifestOnly { state ->
+                        val others = state.pairs.filterNot { it.id == effectivePair.id }
+                        state.copy(pairs = others + refreshedPair)
+                    }
+                    recordAuditLog(
+                        pairId = effectivePair.id,
+                        pairName = effectivePair.name,
+                        level = "INFO",
+                        transport = transportLabel,
+                        action = "ZIP_UP_TO_DATE_SKIPPED",
+                        fileName = effectivePair.archiveFileName.ifBlank { effectivePair.name },
+                        details = "Up to date (v$cloudVersion • ${localSnapshot.fileCount} file(s), ${formatBytes(localSnapshot.totalBytes)}). Fingerprints matched — 0 MB transferred.",
+                        bytesTransferred = 0L
+                    )
+                    val summary = "Up to date (v$cloudVersion) for '${effectivePair.name}' — skipped (0 MB transferred)."
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = false,
+                        stageLabel = "",
+                        currentPairName = effectivePair.name,
+                        processedFiles = localSnapshot.totalItemCount.toInt(),
+                        totalFiles = localSnapshot.totalItemCount.toInt(),
+                        transferredBytes = 0L,
+                        totalBytes = localSnapshot.totalBytes,
+                        statusMessage = summary
+                    )
+                    _bannerNotice.value = summary
+                }
 
-                updateLiveByteProgress(displayFile, processed, 0L)
+                ZipSyncDecision.ZIP_AND_UPLOAD -> {
+                    val nextVersion = maxOf(cloudVersion, localBaseline.lastSyncedVersion) + 1L
+                    val archivePrefix = zipEngine.buildArchiveBasePrefix(effectivePair.id, effectivePair.name)
+                    val archiveFileName = zipEngine.buildVersionedArchiveFileName(effectivePair.id, effectivePair.name, nextVersion)
 
-                when {
-                    // Case 1: Present locally on this device, not yet in FileJump -> Upload to FileJump
-                    localFile != null && remoteFile == null -> {
-                        var itemSucceeded = false
-                        if (direction != SyncDirection.DOWNLOAD_ONLY) {
-                            val uploadRes = uploadLocalItemToFileJump(
-                                pairFolderName = pair.name,
-                                pairId = pair.id,
-                                existingRemoteFile = null,
-                                localItem = localFile,
-                                version = 1L,
-                                onProgressBytes = { fileBytes ->
-                                    updateLiveByteProgress(displayFile, processed, fileBytes)
-                                }
+                    // Stage 2: Fast ZIP Packaging
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = true,
+                        stageLabel = "Zipping (v$nextVersion)",
+                        currentPairName = effectivePair.name,
+                        currentFileName = "Creating $archiveFileName...",
+                        processedFiles = 0,
+                        totalFiles = localScanned.size.coerceAtLeast(1),
+                        transferredBytes = 0L,
+                        totalBytes = localSnapshot.totalBytes.coerceAtLeast(1L),
+                        statusMessage = "Zipping '${effectivePair.name}' (fast compression)..."
+                    )
+
+                    val zipBuild = zipEngine.zipScannedItemsToTempFile(
+                        archiveFileName = archiveFileName,
+                        scannedItems = localScanned,
+                        isCancelled = { cancelRequested },
+                        onProgress = { processedBytes, totalBytes, currentItem, processedItems, totalItems ->
+                            val pct = if (totalBytes > 0L) ((processedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 100
+                            _transferProgress.value = _transferProgress.value.copy(
+                                stageLabel = "Zipping (v$nextVersion)",
+                                currentFileName = currentItem,
+                                processedFiles = processedItems,
+                                totalFiles = totalItems,
+                                transferredBytes = processedBytes,
+                                totalBytes = totalBytes.coerceAtLeast(1L),
+                                statusMessage = "Zipping $currentItem • ${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} ($pct%)"
                             )
-                            uploadRes.onSuccess { (uploadedRecord, storageSummary) ->
-                                itemSucceeded = true
-                                consecutiveFailures = 0
-                                updatedFilesForPair[pathKey] = uploadedRecord
-                                lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
-                                uploadedCount++
-                                bytesMoved += localFile.sizeBytes
-                                dirtySinceLastCloudCheckpoint++
-                                cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
-                                saveLocalCheckpoint()
-                                maybePushCloudCheckpoint(force = false)
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "SUCCESS",
-                                    transport = transportLabel,
-                                    action = if (localFile.isDirectory) "SUBFOLDER_CREATED_FILEJUMP" else "UPLOADED_TO_FILEJUMP",
-                                    fileName = localFile.relativePath,
-                                    details = if (localFile.isDirectory) {
-                                        "Created subfolder '$canonicalPath/${localFile.relativePath}' in $storageSummary."
-                                    } else {
-                                        "Uploaded '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}, SHA-256: ${localFile.sha256Hash.take(12)}…, modified ${formatEpochMs(localFile.lastModifiedEpochMs)}) to $storageSummary."
-                                    },
-                                    bytesTransferred = localFile.sizeBytes
-                                )
-                            }.onFailure { err ->
-                                if (!cancelRequested) {
-                                    failedCount++
-                                    consecutiveFailures++
-                                    if (firstErrorMessage == null) {
-                                        firstErrorMessage = err.localizedMessage ?: err.message ?: "Upload failed"
-                                    }
-                                    updatedFilesForPair.remove(pathKey)
-                                    recordAuditLog(
-                                        pairId = pair.id,
-                                        pairName = pair.name,
-                                        level = "ERROR",
-                                        transport = transportLabel,
-                                        action = "UPLOAD_FAILED",
-                                        fileName = localFile.relativePath,
-                                        details = "Failed to upload '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}) to $backendName: ${err.localizedMessage}. Will retry on next sync.",
-                                        bytesTransferred = 0L
-                                    )
-                                }
-                            }
-                        } else {
-                            itemSucceeded = true
                         }
-                        if (itemSucceeded) {
-                            cumulativeBytesProcessed += itemTargetBytes
-                        }
-                        updateLiveByteProgress(displayFile, processed, 0L)
+                    ).getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "ZIP_BUILD_FAILED",
+                            fileName = archiveFileName,
+                            errorMessage = err.localizedMessage ?: "Failed to create local ZIP archive"
+                        )
+                        return@withLock
                     }
 
-                    // Case 2: Present remotely in FileJump, missing locally on THIS device -> Download & create at exact same path!
-                    localFile == null && remoteFile != null -> {
-                        var itemSucceeded = false
-                        if (direction != SyncDirection.UPLOAD_ONLY) {
-                            val isDir = remoteFile.mimeType == WifiDirectAndFileEngine.FOLDER_MIME_TYPE ||
-                                remoteFile.contentPreview.startsWith(WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX)
-
-                            val written: ScannedFileItem? = if (isDir) {
-                                fileEngine.writeLocalFileOrDirectory(
-                                    pairLocalUriOrPath = canonicalPath,
-                                    relativePath = remoteFile.relativePath,
-                                    fileName = remoteFile.fileName,
-                                    mimeType = WifiDirectAndFileEngine.FOLDER_MIME_TYPE,
-                                    rawBytes = ByteArray(0),
-                                    targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
-                                )
-                            } else {
-                                streamOrDecodeRemoteFileToLocal(
-                                    pairFolderName = pair.name,
-                                    canonicalPath = canonicalPath,
-                                    remoteFile = remoteFile,
-                                    onProgressBytes = { fileBytes ->
-                                        updateLiveByteProgress(displayFile, processed, fileBytes)
-                                    }
-                                )
-                            }
-
-                            if (written != null) {
-                                itemSucceeded = true
-                                consecutiveFailures = 0
-                                val resolvedHash = if (remoteFile.sha256Hash.startsWith("FJ_") && !written.isDirectory) {
-                                    written.sha256Hash
-                                } else {
-                                    remoteFile.sha256Hash
-                                }
-                                val writtenBytes = if (written.sizeBytes > 0L) written.sizeBytes else remoteFile.sizeBytes
-                                updatedFilesForPair[pathKey] = remoteFile.copy(
-                                    sha256Hash = resolvedHash,
-                                    sizeBytes = writtenBytes
-                                )
-                                lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}".lowercase()] = resolvedHash
-                                downloadedCount++
-                                bytesMoved += writtenBytes
-                                dirtySinceLastCloudCheckpoint++
-                                cacheWatchedFileLocally(pair.id, written, remoteFile.sourceDeviceName)
-                                saveLocalCheckpoint()
-                                maybePushCloudCheckpoint(force = false)
-                                val fjId = remoteFile.fileJumpId.ifBlank {
-                                    fileEngine.extractFileJumpId(remoteFile.contentPreview)
-                                }
-                                val sourceStorage = "FileJump (/SageSaveSync/${pair.name}${if (fjId.isNotBlank()) " • File #$fjId" else ""})"
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "SUCCESS",
-                                    transport = transportLabel,
-                                    action = if (isDir) "SUBFOLDER_CREATED_LOCALLY" else "DOWNLOADED_FROM_FILEJUMP",
-                                    fileName = remoteFile.relativePath,
-                                    details = if (isDir) {
-                                        "Created subfolder '${written.localUriOrPath}' on $currentDeviceName to mirror ${remoteFile.sourceDeviceName}."
-                                    } else {
-                                        "Downloaded '${written.localUriOrPath}' (${formatBytes(writtenBytes)}, SHA-256: ${resolvedHash.take(12)}…) from $sourceStorage (authored by ${remoteFile.sourceDeviceName} at ${formatEpochMs(remoteFile.lastModifiedEpochMs)})."
-                                    },
-                                    bytesTransferred = writtenBytes
-                                )
-                            } else if (!cancelRequested) {
-                                failedCount++
-                                consecutiveFailures++
-                                if (firstErrorMessage == null) {
-                                    firstErrorMessage = "Failed to download '${remoteFile.relativePath}' from $backendName"
-                                }
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "ERROR",
-                                    transport = transportLabel,
-                                    action = "DOWNLOAD_FAILED",
-                                    fileName = remoteFile.relativePath,
-                                    details = "Failed to download '${remoteFile.relativePath}' from $backendName to '$canonicalPath/${remoteFile.relativePath}'.",
-                                    bytesTransferred = 0L
-                                )
-                            }
-                        } else {
-                            itemSucceeded = true
-                        }
-                        if (itemSucceeded) {
-                            cumulativeBytesProcessed += itemTargetBytes
-                        }
-                        updateLiveByteProgress(displayFile, processed, 0L)
+                    tempZipFile = zipBuild.zipFile
+                    if (cancelRequested) {
+                        throw CancellationException("Sync canceled after zipping")
                     }
 
-                    // Case 3: Exists both locally and remotely -> Skip if identical, or replace with the latest version in-place!
-                    localFile != null && remoteFile != null -> {
-                        var itemSucceeded = false
-                        val prevWatched = previousWatchedMap[pathKey]
-                        val lastSyncedHash = prevWatched?.sha256Hash
-                            ?: lastMaterializedHashPerFile["${pair.id}:$pathKey"]
+                    // Stage 3: Streaming Upload of Single ZIP directly into /SageSaveSync
+                    val zipSize = zipBuild.compressedSizeBytes
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = true,
+                        stageLabel = "Uploading ZIP (v$nextVersion)",
+                        currentPairName = effectivePair.name,
+                        currentFileName = archiveFileName,
+                        processedFiles = 0,
+                        totalFiles = 1,
+                        transferredBytes = 0L,
+                        totalBytes = zipSize.coerceAtLeast(1L),
+                        statusMessage = "Uploading $archiveFileName (${formatBytes(zipSize)}) to /SageSaveSync..."
+                    )
 
-                        val remoteHasFileJumpId = remoteFile.fileJumpId.isNotBlank() ||
-                            fileEngine.extractFileJumpId(remoteFile.contentPreview).isNotBlank()
-
-                        if (localFile.isDirectory) {
-                            if (isFileJumpActive && !remoteHasFileJumpId) {
-                                uploadLocalItemToFileJump(
-                                    pairFolderName = pair.name,
-                                    pairId = pair.id,
-                                    existingRemoteFile = remoteFile,
-                                    localItem = localFile,
-                                    version = remoteFile.version
-                                ).onSuccess { (mirrored, _) ->
-                                    itemSucceeded = true
-                                    consecutiveFailures = 0
-                                    updatedFilesForPair[pathKey] = mirrored
-                                    uploadedCount++
-                                    dirtySinceLastCloudCheckpoint++
-                                    saveLocalCheckpoint()
-                                }.onFailure { err ->
-                                    if (!cancelRequested) {
-                                        failedCount++
-                                        consecutiveFailures++
-                                        if (firstErrorMessage == null) {
-                                            firstErrorMessage = err.localizedMessage ?: err.message ?: "Folder sync failed"
-                                        }
-                                        updatedFilesForPair.remove(pathKey)
-                                    }
-                                }
-                            } else {
-                                itemSucceeded = true
-                                unchangedCount++
-                            }
-                            cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
-                        } else if (isFileJumpActive && !remoteHasFileJumpId) {
-                            // Remote record had no FileJump ID yet -> upload now
-                            uploadLocalItemToFileJump(
-                                pairFolderName = pair.name,
-                                pairId = pair.id,
-                                existingRemoteFile = remoteFile,
-                                localItem = localFile,
-                                version = remoteFile.version + 1L,
-                                onProgressBytes = { fileBytes ->
-                                    updateLiveByteProgress(displayFile, processed, fileBytes)
-                                }
-                            ).onSuccess { (mirrored, storageSummary) ->
-                                itemSucceeded = true
-                                consecutiveFailures = 0
-                                updatedFilesForPair[pathKey] = mirrored
-                                lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
-                                uploadedCount++
-                                bytesMoved += localFile.sizeBytes
-                                dirtySinceLastCloudCheckpoint++
-                                cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
-                                saveLocalCheckpoint()
-                                maybePushCloudCheckpoint(force = false)
-                                recordAuditLog(
-                                    pairId = pair.id,
-                                    pairName = pair.name,
-                                    level = "SUCCESS",
-                                    transport = transportLabel,
-                                    action = "UPLOADED_TO_FILEJUMP",
-                                    fileName = localFile.relativePath,
-                                    details = "Uploaded '$canonicalPath/${localFile.relativePath}' (${formatBytes(localFile.sizeBytes)}) to $storageSummary.",
-                                    bytesTransferred = localFile.sizeBytes
-                                )
-                            }.onFailure { err ->
-                                if (!cancelRequested) {
-                                    failedCount++
-                                    consecutiveFailures++
-                                    if (firstErrorMessage == null) {
-                                        firstErrorMessage = err.localizedMessage ?: err.message ?: "Upload failed"
-                                    }
-                                    updatedFilesForPair.remove(pathKey)
-                                    recordAuditLog(
-                                        pairId = pair.id,
-                                        pairName = pair.name,
-                                        level = "ERROR",
-                                        transport = transportLabel,
-                                        action = "UPLOAD_FAILED",
-                                        fileName = localFile.relativePath,
-                                        details = "Failed to upload '$canonicalPath/${localFile.relativePath}' to $backendName: ${err.localizedMessage}.",
-                                        bytesTransferred = 0L
-                                    )
-                                }
-                            }
-                        } else {
-                            // Smart Identical-File Verification:
-                            // 1. If remoteFile already has a SHA-256 hash, compare directly.
-                            // 2. If remoteFile has an "FJ_..." placeholder hash (e.g. after an interrupted sync before
-                            //    the manifest was pushed), skip only if byte size AND local sync hash match!
-                            val effectiveRemoteHash = if (remoteFile.sha256Hash.startsWith("FJ_")) {
-                                val sameSize = localFile.sizeBytes == remoteFile.sizeBytes
-                                val matchesPrevSynced = sameSize && (
-                                    (prevWatched != null &&
-                                        prevWatched.sizeBytes == localFile.sizeBytes &&
-                                        prevWatched.sha256Hash == localFile.sha256Hash) ||
-                                        (!lastSyncedHash.isNullOrBlank() && lastSyncedHash == localFile.sha256Hash)
-                                    )
-                                val matchesUntrackedInitialSizeAndTime = sameSize &&
-                                    prevWatched == null &&
-                                    remoteFile.sizeBytes > 0L &&
-                                    localFile.lastModifiedEpochMs <= remoteFile.lastModifiedEpochMs + 5000L
-
-                                if (matchesPrevSynced || matchesUntrackedInitialSizeAndTime) {
-                                    localFile.sha256Hash
-                                } else {
-                                    remoteFile.sha256Hash
-                                }
-                            } else {
-                                remoteFile.sha256Hash
-                            }
-
-                            if (localFile.sha256Hash == effectiveRemoteHash) {
-                                // Files are identical -> Skip without replacing!
-                                itemSucceeded = true
-                                unchangedCount++
-                                lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}".lowercase()] = effectiveRemoteHash
-                                if (remoteFile.sha256Hash != effectiveRemoteHash) {
-                                    updatedFilesForPair[pathKey] = remoteFile.copy(
-                                        sha256Hash = effectiveRemoteHash,
-                                        lastModifiedEpochMs = localFile.lastModifiedEpochMs
-                                    )
-                                    dirtySinceLastCloudCheckpoint++
-                                    saveLocalCheckpoint()
-                                }
-                                cacheWatchedFileLocally(pair.id, localFile, remoteFile.sourceDeviceName)
-                            } else {
-                                // Content differs: determine which version is the latest using last-synced state + timestamps
-                                val localUnchangedSinceLastSync = !lastSyncedHash.isNullOrBlank() &&
-                                    localFile.sha256Hash == lastSyncedHash &&
-                                    effectiveRemoteHash != lastSyncedHash
-                                val remoteUnchangedSinceLastSync = !lastSyncedHash.isNullOrBlank() &&
-                                    effectiveRemoteHash == lastSyncedHash &&
-                                    localFile.sha256Hash != lastSyncedHash
-
-                                val isLocalLatest = when {
-                                    localUnchangedSinceLastSync -> false
-                                    remoteUnchangedSinceLastSync -> true
-                                    policy == ConflictPolicy.SOURCE_WINS -> true
-                                    else -> localFile.lastModifiedEpochMs >= remoteFile.lastModifiedEpochMs
-                                }
-
-                                if (isLocalLatest) {
-                                    val deltaSec = (localFile.lastModifiedEpochMs - remoteFile.lastModifiedEpochMs) / 1000.0
-                                    uploadLocalItemToFileJump(
-                                        pairFolderName = pair.name,
-                                        pairId = pair.id,
-                                        existingRemoteFile = remoteFile,
-                                        localItem = localFile,
-                                        version = remoteFile.version + 1L,
-                                        onProgressBytes = { fileBytes ->
-                                            updateLiveByteProgress(displayFile, processed, fileBytes)
-                                        }
-                                    ).onSuccess { (uploadedRecord, storageSummary) ->
-                                        itemSucceeded = true
-                                        consecutiveFailures = 0
-                                        updatedFilesForPair[pathKey] = uploadedRecord
-                                        lastMaterializedHashPerFile["${pair.id}:${localFile.relativePath}".lowercase()] = localFile.sha256Hash
-                                        conflictWinsCount++
-                                        uploadedCount++
-                                        bytesMoved += localFile.sizeBytes
-                                        dirtySinceLastCloudCheckpoint++
-                                        cacheWatchedFileLocally(pair.id, localFile, currentDeviceName)
-                                        saveLocalCheckpoint()
-                                        maybePushCloudCheckpoint(force = false)
-                                        recordAuditLog(
-                                            pairId = pair.id,
-                                            pairName = pair.name,
-                                            level = "CONFLICT",
-                                            transport = transportLabel,
-                                            action = "KEEP_MOST_RECENT_LOCAL_WIN",
-                                            fileName = localFile.relativePath,
-                                            details = "KEEP LATEST VERSION: Local file '$canonicalPath/${localFile.relativePath}' on $currentDeviceName (${formatEpochMs(localFile.lastModifiedEpochMs)}, ${"%.1f".format(deltaSec)}s diff) replaced older revision in $storageSummary from ${remoteFile.sourceDeviceName}.",
-                                            bytesTransferred = localFile.sizeBytes
-                                        )
-                                    }.onFailure { err ->
-                                        if (!cancelRequested) {
-                                            failedCount++
-                                            consecutiveFailures++
-                                            if (firstErrorMessage == null) {
-                                                firstErrorMessage = err.localizedMessage ?: err.message ?: "Replace upload failed"
-                                            }
-                                            recordAuditLog(
-                                                pairId = pair.id,
-                                                pairName = pair.name,
-                                                level = "ERROR",
-                                                transport = transportLabel,
-                                                action = "UPLOAD_FAILED",
-                                                fileName = localFile.relativePath,
-                                                details = "Failed to replace '${localFile.relativePath}' on $backendName: ${err.localizedMessage}.",
-                                                bytesTransferred = 0L
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    val deltaSec = (remoteFile.lastModifiedEpochMs - localFile.lastModifiedEpochMs) / 1000.0
-                                    val updatedLocal = streamOrDecodeRemoteFileToLocal(
-                                        pairFolderName = pair.name,
-                                        canonicalPath = canonicalPath,
-                                        remoteFile = remoteFile,
-                                        onProgressBytes = { fileBytes ->
-                                            updateLiveByteProgress(displayFile, processed, fileBytes)
-                                        }
-                                    )
-                                    if (updatedLocal != null) {
-                                        itemSucceeded = true
-                                        consecutiveFailures = 0
-                                        val resolvedHash = updatedLocal.sha256Hash.ifBlank { effectiveRemoteHash }
-                                        val writtenBytes = if (updatedLocal.sizeBytes > 0L) updatedLocal.sizeBytes else remoteFile.sizeBytes
-                                        updatedFilesForPair[pathKey] = remoteFile.copy(
-                                            sha256Hash = resolvedHash,
-                                            sizeBytes = writtenBytes
-                                        )
-                                        lastMaterializedHashPerFile["${pair.id}:${remoteFile.relativePath}".lowercase()] = resolvedHash
-                                        conflictWinsCount++
-                                        downloadedCount++
-                                        bytesMoved += writtenBytes
-                                        dirtySinceLastCloudCheckpoint++
-                                        cacheWatchedFileLocally(pair.id, updatedLocal, remoteFile.sourceDeviceName)
-                                        saveLocalCheckpoint()
-                                        maybePushCloudCheckpoint(force = false)
-                                        recordAuditLog(
-                                            pairId = pair.id,
-                                            pairName = pair.name,
-                                            level = "CONFLICT",
-                                            transport = transportLabel,
-                                            action = "KEEP_MOST_RECENT_REMOTE_WIN",
-                                            fileName = remoteFile.relativePath,
-                                            details = "KEEP LATEST VERSION: Newer file from ${remoteFile.sourceDeviceName} (${formatEpochMs(remoteFile.lastModifiedEpochMs)}, ${"%.1f".format(deltaSec)}s diff) downloaded from $backendName and overwrote older local file at '$canonicalPath/${remoteFile.relativePath}' on $currentDeviceName.",
-                                            bytesTransferred = writtenBytes
-                                        )
-                                    } else if (!cancelRequested) {
-                                        failedCount++
-                                        consecutiveFailures++
-                                        if (firstErrorMessage == null) {
-                                            firstErrorMessage = "Failed to download newer '${remoteFile.relativePath}' from $backendName"
-                                        }
-                                        recordAuditLog(
-                                            pairId = pair.id,
-                                            pairName = pair.name,
-                                            level = "ERROR",
-                                            transport = transportLabel,
-                                            action = "DOWNLOAD_FAILED",
-                                            fileName = remoteFile.relativePath,
-                                            details = "Failed to download newer version of '${remoteFile.relativePath}' from $backendName.",
-                                            bytesTransferred = 0L
-                                        )
-                                    }
-                                }
-                            }
+                    val uploadedFileJumpId = fileJumpClient.uploadZipArchiveToRoot(
+                        archiveFileName = archiveFileName,
+                        zipFile = zipBuild.zipFile,
+                        onProgressBytes = { sentBytes ->
+                            val pct = if (zipSize > 0L) ((sentBytes * 100L) / zipSize).toInt().coerceIn(0, 100) else 100
+                            _transferProgress.value = _transferProgress.value.copy(
+                                stageLabel = "Uploading ZIP (v$nextVersion)",
+                                currentFileName = archiveFileName,
+                                processedFiles = if (sentBytes >= zipSize) 1 else 0,
+                                totalFiles = 1,
+                                transferredBytes = sentBytes.coerceAtMost(zipSize),
+                                totalBytes = zipSize.coerceAtLeast(1L),
+                                statusMessage = "Uploading $archiveFileName • ${formatBytes(sentBytes)} / ${formatBytes(zipSize)} ($pct%)"
+                            )
                         }
-                        if (itemSucceeded) {
-                            cumulativeBytesProcessed += itemTargetBytes
-                        }
-                        updateLiveByteProgress(displayFile, processed, 0L)
+                    ).getOrElse { err ->
+                        if (cancelRequested) throw CancellationException("Upload canceled by user")
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "ZIP_UPLOAD_FAILED",
+                            fileName = archiveFileName,
+                            errorMessage = err.localizedMessage ?: "FileJump ZIP upload failed"
+                        )
+                        return@withLock
                     }
+
+                    if (cancelRequested) {
+                        throw CancellationException("Sync canceled before committing manifest")
+                    }
+
+                    // Stage 4: Commit updated manifest FIRST (atomic safety), then delete superseded old ZIPs!
+                    val now = System.currentTimeMillis()
+                    val archiveTimestamp = localSnapshot.newestModifiedEpochMs.takeIf { it > 0L } ?: now
+                    val updatedPair = effectivePair.copy(
+                        fileCount = localSnapshot.totalItemCount,
+                        totalBytes = localSnapshot.totalBytes,
+                        lastSyncStatus = if (isConflictResolution) "CONFLICT_RESOLVED (v$nextVersion)" else "SYNCED (v$nextVersion)",
+                        lastSyncedDeviceName = currentDeviceName,
+                        updatedEpochMs = now,
+                        archiveFileName = archiveFileName,
+                        archiveFileJumpId = uploadedFileJumpId,
+                        archiveVersion = nextVersion,
+                        archiveFingerprint = localSnapshot.fingerprint,
+                        archiveZipSizeBytes = zipSize,
+                        archiveUpdatedEpochMs = archiveTimestamp
+                    )
+
+                    val manifestFilesForPair = localScanned.map { item ->
+                        CloudSyncFile(
+                            id = "${effectivePair.id}_${item.relativePath}",
+                            pairId = effectivePair.id,
+                            relativePath = item.relativePath,
+                            fileName = item.fileName,
+                            mimeType = item.mimeType,
+                            sizeBytes = item.sizeBytes,
+                            lastModifiedEpochMs = item.lastModifiedEpochMs,
+                            sha256Hash = item.sha256Hash,
+                            sourceDeviceId = currentDeviceId,
+                            sourceDeviceName = currentDeviceName,
+                            contentPreview = item.contentPreview.take(180),
+                            fileJumpId = uploadedFileJumpId,
+                            version = nextVersion
+                        )
+                    }
+
+                    val thisDevice = SyncDevice(
+                        id = currentDeviceId,
+                        deviceName = currentDeviceName,
+                        deviceModel = Build.MODEL,
+                        transportMode = "FILEJUMP_AND_P2P",
+                        ipAddress = fileEngine.resolveLocalIpv4Address(),
+                        online = true,
+                        syncedFilesCount = localSnapshot.fileCount,
+                        updatedEpochMs = now
+                    )
+
+                    val pushManifestRes = fileJumpClient.updateAndPushManifest { state ->
+                        val otherPairs = state.pairs.filterNot { it.id == effectivePair.id }
+                        val otherFiles = state.files.filterNot { it.pairId == effectivePair.id }
+                        val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
+                        state.copy(
+                            pairs = otherPairs + updatedPair,
+                            files = otherFiles + manifestFilesForPair,
+                            devices = otherDevices + thisDevice
+                        )
+                    }
+                    if (pushManifestRes.isFailure) {
+                        val errMsg = pushManifestRes.exceptionOrNull()?.localizedMessage ?: "Failed to update .sagesavesync_manifest.json"
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "MANIFEST_COMMIT_FAILED",
+                            fileName = ".sagesavesync_manifest.json",
+                            errorMessage = errMsg
+                        )
+                        return@withLock
+                    }
+
+                    // Delete older ZIP archive versions & any duplicates so ONLY the latest ZIP remains in /SageSaveSync
+                    fileJumpClient.cleanupOldArchivesForPair(
+                        archiveBasePrefix = archivePrefix,
+                        keepFileJumpId = uploadedFileJumpId,
+                        previousFileJumpId = cloudFileJumpId.takeIf { it.isNotBlank() }
+                    )
+
+                    // Persist per-device local sync baseline
+                    zipEngine.saveLocalBaseline(
+                        LocalSyncBaseline(
+                            pairId = effectivePair.id,
+                            lastSyncedVersion = nextVersion,
+                            lastSyncedLocalFingerprint = localSnapshot.fingerprint,
+                            lastSyncedCloudFingerprint = localSnapshot.fingerprint,
+                            lastSyncedEpochMs = now
+                        )
+                    )
+
+                    // Refresh local watched files cache for File Explorer tab
+                    localDao.deleteFilesForPair(effectivePair.id)
+                    localScanned.forEach { cacheWatchedFileLocally(effectivePair.id, it, currentDeviceName) }
+
+                    recordAuditLog(
+                        pairId = effectivePair.id,
+                        pairName = effectivePair.name,
+                        level = if (isConflictResolution) "CONFLICT" else "SUCCESS",
+                        transport = transportLabel,
+                        action = if (isConflictResolution) "ZIP_CONFLICT_LOCAL_WIN_UPLOADED" else "ZIP_UPLOADED_TO_FILEJUMP",
+                        fileName = archiveFileName,
+                        details = "Uploaded '$archiveFileName' (v$nextVersion • ${formatBytes(zipSize)} ZIP from ${localSnapshot.fileCount} file(s) & ${localSnapshot.directoryCount} subfolder(s), ${formatBytes(localSnapshot.totalBytes)} raw) to /SageSaveSync (#$uploadedFileJumpId) and cleaned superseded archives.",
+                        bytesTransferred = zipSize
+                    )
+
+                    val summary = "Uploaded '${effectivePair.name}' v$nextVersion (${formatBytes(zipSize)} ZIP, ${localSnapshot.fileCount} files) to /SageSaveSync."
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = false,
+                        stageLabel = "",
+                        currentPairName = effectivePair.name,
+                        currentFileName = archiveFileName,
+                        processedFiles = localScanned.size,
+                        totalFiles = localScanned.size,
+                        transferredBytes = zipSize,
+                        totalBytes = zipSize,
+                        conflictsResolvedKeepRecent = if (isConflictResolution) 1 else 0,
+                        statusMessage = summary
+                    )
+                    _bannerNotice.value = summary
+                }
+
+                ZipSyncDecision.DOWNLOAD_AND_EXTRACT -> {
+                    val archiveFileName = effectivePair.archiveFileName.ifBlank {
+                        zipEngine.buildVersionedArchiveFileName(effectivePair.id, effectivePair.name, cloudVersion)
+                    }
+                    val expectedZipSize = effectivePair.archiveZipSizeBytes.coerceAtLeast(1L)
+
+                    // Free-space pre-check before downloading
+                    zipEngine.checkSufficientCacheSpace(expectedZipSize).onFailure { err ->
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "INSUFFICIENT_STORAGE",
+                            fileName = archiveFileName,
+                            errorMessage = err.localizedMessage ?: "Not enough storage space to download ZIP"
+                        )
+                        return@withLock
+                    }
+
+                    val downloadDest = File(
+                        zipEngine.getTempZipCacheDir(),
+                        "dl_${System.currentTimeMillis()}_${archiveFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")}"
+                    )
+                    tempZipFile = downloadDest
+
+                    // Stage 2: Streaming Download of Latest ZIP from /SageSaveSync
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = true,
+                        stageLabel = "Downloading ZIP (v$cloudVersion)",
+                        currentPairName = effectivePair.name,
+                        currentFileName = archiveFileName,
+                        processedFiles = 0,
+                        totalFiles = 1,
+                        transferredBytes = 0L,
+                        totalBytes = expectedZipSize,
+                        statusMessage = "Downloading $archiveFileName (v$cloudVersion) from /SageSaveSync..."
+                    )
+
+                    val downloadedZip = fileJumpClient.downloadZipArchiveToTempFile(
+                        fileJumpId = cloudFileJumpId,
+                        archiveFileName = archiveFileName,
+                        destinationFile = downloadDest,
+                        onProgressBytes = { receivedBytes ->
+                            val denom = maxOf(expectedZipSize, receivedBytes, 1L)
+                            val pct = ((receivedBytes * 100L) / denom).toInt().coerceIn(0, 100)
+                            _transferProgress.value = _transferProgress.value.copy(
+                                stageLabel = "Downloading ZIP (v$cloudVersion)",
+                                currentFileName = archiveFileName,
+                                processedFiles = 0,
+                                totalFiles = 1,
+                                transferredBytes = receivedBytes,
+                                totalBytes = denom,
+                                statusMessage = "Downloading $archiveFileName • ${formatBytes(receivedBytes)} / ${formatBytes(denom)} ($pct%)"
+                            )
+                        }
+                    ).getOrElse { err ->
+                        if (cancelRequested) throw CancellationException("Download canceled by user")
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "ZIP_DOWNLOAD_FAILED",
+                            fileName = archiveFileName,
+                            errorMessage = err.localizedMessage ?: "Failed to download ZIP from FileJump"
+                        )
+                        return@withLock
+                    }
+
+                    if (cancelRequested) {
+                        throw CancellationException("Sync canceled before extraction")
+                    }
+
+                    // Stage 3: Safe Merge Extraction to Exact Same Storage Path
+                    val downloadedSize = downloadedZip.length()
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = true,
+                        stageLabel = "Extracting (v$cloudVersion)",
+                        currentPairName = effectivePair.name,
+                        currentFileName = "Extracting to $canonicalPath...",
+                        processedFiles = 0,
+                        totalFiles = effectivePair.fileCount.toInt().coerceAtLeast(1),
+                        transferredBytes = 0L,
+                        totalBytes = maxOf(effectivePair.totalBytes, downloadedSize, 1L),
+                        statusMessage = "Extracting $archiveFileName into '$canonicalPath' (keeping extra local files)..."
+                    )
+
+                    val extractRes = zipEngine.extractZipToLocalFolder(
+                        zipFile = downloadedZip,
+                        targetRootPath = canonicalPath,
+                        backupConflictingLocalFiles = backupConflictingLocalFiles,
+                        conflictDeviceSuffix = currentDeviceName,
+                        isCancelled = { cancelRequested },
+                        onProgress = { extractedBytes, estimatedTotal, currentEntry, extractedCount ->
+                            val denom = maxOf(estimatedTotal, extractedBytes, 1L)
+                            val pct = ((extractedBytes * 100L) / denom).toInt().coerceIn(0, 100)
+                            _transferProgress.value = _transferProgress.value.copy(
+                                stageLabel = "Extracting (v$cloudVersion)",
+                                currentFileName = currentEntry,
+                                processedFiles = extractedCount,
+                                totalFiles = maxOf(effectivePair.fileCount.toInt(), extractedCount, 1),
+                                transferredBytes = extractedBytes,
+                                totalBytes = denom,
+                                statusMessage = "Extracting $currentEntry • ${formatBytes(extractedBytes)} / ${formatBytes(denom)} ($pct%)"
+                            )
+                        }
+                    ).getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        handleSyncFailure(
+                            pair = effectivePair,
+                            transportLabel = transportLabel,
+                            action = "ZIP_EXTRACT_FAILED",
+                            fileName = archiveFileName,
+                            errorMessage = err.localizedMessage ?: "Failed to extract downloaded ZIP archive"
+                        )
+                        return@withLock
+                    }
+
+                    // Rescan post-extract local state and save baseline so extra local files don't trigger re-upload
+                    val postScan = fileEngine.scanSyncTarget(canonicalPath, effectivePair.includeSubfolders)
+                    val postSnapshot = zipEngine.computeFolderSnapshot(postScan)
+                    val now = System.currentTimeMillis()
+
+                    zipEngine.saveLocalBaseline(
+                        LocalSyncBaseline(
+                            pairId = effectivePair.id,
+                            lastSyncedVersion = cloudVersion,
+                            lastSyncedLocalFingerprint = postSnapshot.fingerprint,
+                            lastSyncedCloudFingerprint = cloudFingerprint,
+                            lastSyncedEpochMs = now
+                        )
+                    )
+
+                    val updatedPair = effectivePair.copy(
+                        fileCount = postSnapshot.totalItemCount,
+                        totalBytes = postSnapshot.totalBytes,
+                        lastSyncStatus = if (isConflictResolution) "CONFLICT_RESOLVED (v$cloudVersion)" else "SYNCED (v$cloudVersion)",
+                        updatedEpochMs = now
+                    )
+                    fileJumpClient.updateLocalCachedManifestOnly { state ->
+                        val others = state.pairs.filterNot { it.id == effectivePair.id }
+                        state.copy(pairs = others + updatedPair)
+                    }
+
+                    localDao.deleteFilesForPair(effectivePair.id)
+                    postScan.forEach {
+                        cacheWatchedFileLocally(
+                            effectivePair.id,
+                            it,
+                            effectivePair.lastSyncedDeviceName.ifBlank { "FileJump Cloud" }
+                        )
+                    }
+
+                    recordAuditLog(
+                        pairId = effectivePair.id,
+                        pairName = effectivePair.name,
+                        level = if (isConflictResolution) "CONFLICT" else "SUCCESS",
+                        transport = transportLabel,
+                        action = if (isConflictResolution) "ZIP_CONFLICT_CLOUD_WIN_EXTRACTED" else "ZIP_DOWNLOADED_AND_EXTRACTED",
+                        fileName = archiveFileName,
+                        details = "Downloaded '$archiveFileName' (v$cloudVersion • ${formatBytes(downloadedSize)} ZIP) from /SageSaveSync and merge-extracted ${extractRes.filesExtracted} file(s) & ${extractRes.directoriesCreated} subfolder(s) into '$canonicalPath' (extra local files preserved${if (extractRes.conflictCopiesCreated > 0) ", ${extractRes.conflictCopiesCreated} conflict backup(s)" else ""}).",
+                        bytesTransferred = downloadedSize
+                    )
+
+                    val summary = "Downloaded & extracted '${effectivePair.name}' v$cloudVersion (${extractRes.filesExtracted} files into '$canonicalPath')."
+                    _transferProgress.value = ActiveTransferProgress(
+                        isSyncing = false,
+                        stageLabel = "",
+                        currentPairName = effectivePair.name,
+                        currentFileName = archiveFileName,
+                        processedFiles = extractRes.filesExtracted + extractRes.directoriesCreated,
+                        totalFiles = extractRes.filesExtracted + extractRes.directoriesCreated,
+                        transferredBytes = downloadedSize,
+                        totalBytes = downloadedSize,
+                        conflictsResolvedKeepRecent = if (isConflictResolution) 1 else 0,
+                        statusMessage = summary
+                    )
+                    _bannerNotice.value = summary
                 }
             }
-        } finally {
+        } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                val finalScan = fileEngine.scanSyncTarget(canonicalPath, pair.includeSubfolders)
-                val finalBytes = finalScan.sumOf { it.sizeBytes }
-                val allTransfersFailed = failedCount > 0 && uploadedCount == 0 && downloadedCount == 0
-                val finalStatus = when {
-                    cancelRequested -> "CANCELED_CHECKPOINT_SAVED"
-                    allTransfersFailed -> "SYNC_FAILED"
-                    failedCount > 0 -> "PARTIAL_SYNC ($failedCount retry pending)"
-                    conflictWinsCount > 0 -> "CONFLICT_RESOLVED"
-                    else -> "SYNCED"
-                }
-                val now = System.currentTimeMillis()
-
-                val updatedPair = pair.copy(
-                    fileCount = maxOf(finalScan.size.toLong(), updatedFilesForPair.size.toLong()),
-                    totalBytes = maxOf(finalBytes, updatedFilesForPair.values.sumOf { it.sizeBytes }),
-                    lastSyncStatus = finalStatus,
-                    lastSyncedDeviceName = currentDeviceName,
-                    updatedEpochMs = now
+                val msg = "Sync canceled for '${effectivePair.name}'. Cloud archive and local baseline left intact."
+                recordAuditLog(
+                    pairId = effectivePair.id,
+                    pairName = effectivePair.name,
+                    level = "WARN",
+                    transport = transportLabel,
+                    action = "ZIP_SYNC_CANCELED",
+                    fileName = effectivePair.name,
+                    details = msg,
+                    bytesTransferred = 0L
                 )
-
-                val thisDevice = SyncDevice(
-                    id = currentDeviceId,
-                    deviceName = currentDeviceName,
-                    deviceModel = Build.MODEL,
-                    transportMode = "FILEJUMP_AND_P2P",
-                    ipAddress = fileEngine.resolveLocalIpv4Address(),
-                    online = true,
-                    syncedFilesCount = updatedPair.fileCount,
-                    updatedEpochMs = now
-                )
-
-                // Only push .sagesavesync_manifest.json to FileJump when real work succeeded or everything is clean!
-                // Never upload an empty manifest if every file upload failed.
-                val shouldPushCloudManifest = uploadedCount > 0 || downloadedCount > 0 || (failedCount == 0 && !cancelRequested)
-                if (shouldPushCloudManifest) {
-                    fileJumpClient.updateAndPushManifest { state ->
-                        val otherPairs = state.pairs.filterNot { it.id == pair.id }
-                        val otherFiles = state.files.filterNot { it.pairId == pair.id }
-                        val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
-                        state.copy(
-                            pairs = otherPairs + updatedPair,
-                            files = otherFiles + updatedFilesForPair.values,
-                            devices = otherDevices + thisDevice
-                        )
-                    }
-                } else {
-                    fileJumpClient.updateLocalCachedManifestOnly { state ->
-                        val otherPairs = state.pairs.filterNot { it.id == pair.id }
-                        val otherFiles = state.files.filterNot { it.pairId == pair.id }
-                        val otherDevices = state.devices.filterNot { it.id == currentDeviceId }
-                        state.copy(
-                            pairs = otherPairs + updatedPair,
-                            files = otherFiles + updatedFilesForPair.values,
-                            devices = otherDevices + thisDevice
-                        )
-                    }
-                }
-
-                val summary = when {
-                    cancelRequested -> "Sync canceled for '$canonicalPath': $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped (checkpoint saved)."
-                    allTransfersFailed -> "Sync failed for '${pair.name}' ($failedCount error(s)${if (abortedDueToRepeatedErrors) ", stopped early" else ""}): ${firstErrorMessage ?: "Check Activity Log for details"}."
-                    failedCount > 0 -> "Partial sync for '$canonicalPath': $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped, $failedCount failed (${firstErrorMessage ?: "tap Sync to retry"})."
-                    else -> "Synced '$canonicalPath' ↔ $backendName: $uploadedCount uploaded, $downloadedCount downloaded, $unchangedCount identical skipped, $conflictWinsCount conflict(s) resolved."
-                }
                 _transferProgress.value = ActiveTransferProgress(
                     isSyncing = false,
-                    currentPairName = pair.name,
-                    currentFileName = "",
-                    processedFiles = processed,
-                    totalFiles = allPathKeys.size,
-                    transferredBytes = cumulativeBytesProcessed.coerceAtMost(totalBytesToSync),
-                    totalBytes = totalBytesToSync,
-                    conflictsResolvedKeepRecent = conflictWinsCount,
-                    statusMessage = summary
+                    stageLabel = "",
+                    currentPairName = effectivePair.name,
+                    statusMessage = msg
                 )
-                _bannerNotice.value = summary
+                _bannerNotice.value = msg
             }
+            throw ce
+        } finally {
+            // Guaranteed cleanup of temporary ZIP archive in cache whether sync succeeded, failed, or was canceled
+            zipEngine.safeDeleteFile(tempZipFile)
         }
+    }
+
+    private suspend fun handleSyncFailure(
+        pair: SyncPair,
+        transportLabel: String,
+        action: String,
+        fileName: String,
+        errorMessage: String
+    ) {
+        val now = System.currentTimeMillis()
+        fileJumpClient.updateLocalCachedManifestOnly { state ->
+            val others = state.pairs.filterNot { it.id == pair.id }
+            state.copy(
+                pairs = others + pair.copy(
+                    lastSyncStatus = "SYNC_FAILED",
+                    updatedEpochMs = now
+                )
+            )
+        }
+        recordAuditLog(
+            pairId = pair.id,
+            pairName = pair.name,
+            level = "ERROR",
+            transport = transportLabel,
+            action = action,
+            fileName = fileName,
+            details = "Sync failed for '${pair.name}': $errorMessage",
+            bytesTransferred = 0L
+        )
+        val summary = "Sync failed for '${pair.name}': $errorMessage"
+        _transferProgress.value = ActiveTransferProgress(
+            isSyncing = false,
+            stageLabel = "",
+            currentPairName = pair.name,
+            transferredBytes = 0L,
+            totalBytes = 0L,
+            statusMessage = summary
+        )
+        _bannerNotice.value = summary
     }
 
     /**
@@ -1279,129 +1276,6 @@ class SyncViewModel(
         }
     }
 
-    /**
-     * Uploads a local file or directory directly to FileJump (`/SageSaveSync/<pairFolderName>/<relativePath>`)
-     * using streaming I/O and returns `Result<Pair<CloudSyncFile, String>>`.
-     * Never swallows errors so failed uploads are never falsely marked as synced.
-     */
-    private suspend fun uploadLocalItemToFileJump(
-        pairFolderName: String,
-        pairId: String,
-        existingRemoteFile: CloudSyncFile?,
-        localItem: ScannedFileItem,
-        version: Long,
-        onProgressBytes: ((Long) -> Unit)? = null
-    ): Result<Pair<CloudSyncFile, String>> {
-        val targetDocId = existingRemoteFile?.id ?: "${pairId}_${localItem.relativePath}"
-        val hasFileJumpToken = fileJumpClient.getApiToken().isNotBlank()
-
-        val payloadEnvelope: String
-        val uploadedFileJumpId: String
-        val storageDescription: String
-
-        if (localItem.isDirectory) {
-            if (hasFileJumpToken) {
-                val folderRes = fileJumpClient.ensureFolderHierarchy(pairFolderName, localItem.relativePath)
-                val fjFolderId = folderRes.getOrElse { err ->
-                    return Result.failure(err)
-                }
-                uploadedFileJumpId = fjFolderId
-                storageDescription = "FileJump (/SageSaveSync/$pairFolderName/${localItem.relativePath} • Folder #$fjFolderId)"
-            } else {
-                uploadedFileJumpId = ""
-                storageDescription = "Local Manifest (Set FileJump API Token in Settings to push online)"
-            }
-            payloadEnvelope = "${WifiDirectAndFileEngine.FOLDER_PAYLOAD_PREFIX}${localItem.relativePath}"
-        } else {
-            val previousFjId = existingRemoteFile?.fileJumpId?.ifBlank {
-                fileEngine.extractFileJumpId(existingRemoteFile.contentPreview)
-            }
-            if (hasFileJumpToken) {
-                val uploadRes = fileJumpClient.uploadBinaryFile(
-                    pairFolderName = pairFolderName,
-                    relativePath = localItem.relativePath,
-                    fileName = localItem.fileName,
-                    mimeType = localItem.mimeType,
-                    rawBytes = localItem.rawBytes,
-                    previousFileJumpId = previousFjId,
-                    localUriOrPath = localItem.localUriOrPath,
-                    fileSizeBytes = localItem.sizeBytes,
-                    onProgressBytes = onProgressBytes
-                )
-                uploadedFileJumpId = uploadRes.getOrElse { err ->
-                    return Result.failure(err)
-                }
-                payloadEnvelope = "${WifiDirectAndFileEngine.FILEJUMP_PAYLOAD_PREFIX}$uploadedFileJumpId|${localItem.contentPreview.take(180)}"
-                storageDescription = "FileJump (/SageSaveSync/$pairFolderName • File #$uploadedFileJumpId)"
-            } else {
-                uploadedFileJumpId = ""
-                payloadEnvelope = fileEngine.encodePayloadEnvelope(localItem.rawBytes)
-                storageDescription = "Local Manifest (Set FileJump API Token in Settings to push online)"
-            }
-        }
-
-        val record = CloudSyncFile(
-            id = targetDocId,
-            pairId = pairId,
-            relativePath = localItem.relativePath,
-            fileName = localItem.fileName,
-            mimeType = localItem.mimeType,
-            sizeBytes = localItem.sizeBytes,
-            lastModifiedEpochMs = localItem.lastModifiedEpochMs,
-            sha256Hash = localItem.sha256Hash,
-            sourceDeviceId = currentDeviceId,
-            sourceDeviceName = currentDeviceName,
-            contentPreview = payloadEnvelope,
-            fileJumpId = uploadedFileJumpId,
-            version = version
-        )
-        return Result.success(record to storageDescription)
-    }
-
-    /**
-     * Streams a remote file from FileJump directly into `canonicalPath/remoteFile.relativePath`
-     * without buffering large files in RAM. Falls back to decoding an inline payload envelope
-     * only when no FileJump token is active or for small simulated revisions.
-     */
-    private suspend fun streamOrDecodeRemoteFileToLocal(
-        pairFolderName: String,
-        canonicalPath: String,
-        remoteFile: CloudSyncFile,
-        onProgressBytes: ((Long) -> Unit)? = null
-    ): ScannedFileItem? {
-        val fileJumpId = remoteFile.fileJumpId.ifBlank {
-            fileEngine.extractFileJumpId(remoteFile.contentPreview)
-        }
-        if (fileJumpClient.getApiToken().isNotBlank()) {
-            val streamed = fileJumpClient.downloadFileToLocalTarget(
-                fileJumpId = fileJumpId,
-                pairFolderName = pairFolderName,
-                pairLocalUriOrPath = canonicalPath,
-                relativePath = remoteFile.relativePath,
-                fileName = remoteFile.fileName,
-                mimeType = remoteFile.mimeType,
-                targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs,
-                onProgressBytes = onProgressBytes
-            ).getOrNull()
-            if (streamed != null) {
-                return streamed
-            }
-        }
-        val fallbackBytes = fileEngine.decodeRawBytesFromEnvelope(remoteFile.contentPreview)
-        if (fallbackBytes.isNotEmpty() || remoteFile.sizeBytes == 0L) {
-            onProgressBytes?.invoke(fallbackBytes.size.toLong())
-            return fileEngine.writeLocalFileOrDirectory(
-                pairLocalUriOrPath = canonicalPath,
-                relativePath = remoteFile.relativePath,
-                fileName = remoteFile.fileName,
-                mimeType = remoteFile.mimeType,
-                rawBytes = fallbackBytes,
-                targetLastModifiedEpochMs = remoteFile.lastModifiedEpochMs
-            )
-        }
-        return null
-    }
-
     fun saveOrSimulateFileRevision(
         pair: SyncPair,
         relativePath: String,
@@ -1414,83 +1288,27 @@ class SyncViewModel(
             val nowMs = System.currentTimeMillis()
             val bytes = newContent.toByteArray(Charsets.UTF_8)
             val sha = fileEngine.computeSha256(bytes)
-            val envelope = fileEngine.encodePayloadEnvelope(bytes = bytes)
 
-            when (simulateOrigin) {
-                "LOCAL_NOW" -> {
-                    val saved = fileEngine.writeLocalFileContent(
-                        pairLocalUri = canonicalPath,
-                        relativePath = relativePath,
-                        fileName = fileName,
-                        content = newContent,
-                        targetLastModifiedEpochMs = nowMs
-                    )
-                    if (saved != null) {
-                        cacheWatchedFileLocally(pair.id, saved, currentDeviceName)
-                        recordAuditLog(
-                            pairId = pair.id,
-                            pairName = pair.name,
-                            level = "INFO",
-                            transport = "LOCAL_ENGINE",
-                            action = "LOCAL_FILE_MODIFIED",
-                            fileName = "$canonicalPath/$relativePath",
-                            details = "Saved '$canonicalPath/$relativePath' locally on $currentDeviceName (timestamp ${formatEpochMs(nowMs)}, SHA-256 ${sha.take(12)}…).",
-                            bytesTransferred = saved.sizeBytes
-                        )
-                        executeSyncForPair(pair)
-                    }
-                }
-
-                "REMOTE_NEWER", "REMOTE_OLDER" -> {
-                    val simulatedMs = if (simulateOrigin == "REMOTE_NEWER") {
-                        nowMs + 45_000L
-                    } else {
-                        (nowMs - 120_000L).coerceAtLeast(1000L)
-                    }
-                    val peerName = "Secondary Android Device (FileJump Peer)"
-                    val existingCloud = fileJumpClient.manifestState.value.files
-                        .firstOrNull { it.pairId == pair.id && it.relativePath == relativePath }
-
-                    val uploadedFjId = if (fileJumpClient.getApiToken().isNotBlank()) {
-                        fileJumpClient.uploadBinaryFile(
-                            pairFolderName = pair.name,
-                            relativePath = relativePath,
-                            fileName = fileName,
-                            mimeType = fileEngine.guessMimeType(fileName),
-                            rawBytes = bytes,
-                            previousFileJumpId = existingCloud?.fileJumpId
-                        ).getOrNull().orEmpty()
-                    } else {
-                        ""
-                    }
-
-                    val simulatedFile = CloudSyncFile(
-                        id = existingCloud?.id ?: "${pair.id}_$relativePath",
-                        pairId = pair.id,
-                        relativePath = relativePath,
-                        fileName = fileName,
-                        mimeType = fileEngine.guessMimeType(fileName),
-                        sizeBytes = bytes.size.toLong(),
-                        lastModifiedEpochMs = simulatedMs,
-                        sha256Hash = sha,
-                        sourceDeviceId = "dev_filejump_peer",
-                        sourceDeviceName = peerName,
-                        contentPreview = if (uploadedFjId.isNotBlank()) {
-                            fileEngine.encodeFileJumpEnvelope(uploadedFjId, bytes)
-                        } else {
-                            envelope
-                        },
-                        fileJumpId = uploadedFjId,
-                        version = (existingCloud?.version ?: 1L) + 1L
-                    )
-
-                    fileJumpClient.updateAndPushManifest { state ->
-                        val others = state.files.filterNot { it.pairId == pair.id && it.relativePath == relativePath }
-                        state.copy(files = others + simulatedFile)
-                    }
-                    delay(150)
-                    executeSyncForPair(pair)
-                }
+            val saved = fileEngine.writeLocalFileContent(
+                pairLocalUri = canonicalPath,
+                relativePath = relativePath,
+                fileName = fileName,
+                content = newContent,
+                targetLastModifiedEpochMs = nowMs
+            )
+            if (saved != null) {
+                cacheWatchedFileLocally(pair.id, saved, currentDeviceName)
+                recordAuditLog(
+                    pairId = pair.id,
+                    pairName = pair.name,
+                    level = "INFO",
+                    transport = "LOCAL_ENGINE",
+                    action = "LOCAL_FILE_MODIFIED",
+                    fileName = "$canonicalPath/$relativePath",
+                    details = "Saved '$canonicalPath/$relativePath' locally on $currentDeviceName (timestamp ${formatEpochMs(nowMs)}, SHA-256 ${sha.take(12)}…).",
+                    bytesTransferred = saved.sizeBytes
+                )
+                _bannerNotice.value = "Saved '$relativePath' locally. Tap 'Sync Now' to upload a new ZIP revision to /SageSaveSync."
             }
         }
     }
@@ -1648,7 +1466,7 @@ class SyncViewModel(
         val localLogs = localLogsState.value
         val sb = StringBuilder()
         sb.appendLine("======================================================================")
-        sb.appendLine("SAGESAVESYNC MULTI-DEVICE FILEJUMP (/SageSaveSync) & P2P AUDIT LOG")
+        sb.appendLine("SAGESAVESYNC MULTI-DEVICE FILEJUMP (/SageSaveSync ZIP) & P2P AUDIT LOG")
         sb.appendLine("Generated by: $currentDeviceName ($currentDeviceId)")
         sb.appendLine("Export Timestamp: ${formatEpochMs(System.currentTimeMillis())}")
         sb.appendLine("Total Entries: ${localLogs.size}")
